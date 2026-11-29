@@ -1,0 +1,10 @@
+# downloaded model files
+models/
+# audio, transcripts and job state
+data/
+# call log (sizes and timings, written at run time)
+gateway/calls.jsonl
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

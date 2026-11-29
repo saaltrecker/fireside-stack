@@ -1,0 +1,21 @@
+# Everything an application needs besides the models: database with vector search, queue, file storage.
+# Ports are shifted so they do not collide with other local projects.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: deliberaide_v2
+    ports: ["5440:5432"]
+    volumes: ["db:/var/lib/postgresql/data"]
+  queue:
+    image: redis:7-alpine
+    ports: ["6390:6379"]
+  files:
+    image: mcr.microsoft.com/azure-storage/azurite     # open-source emulator of the blob storage interface the application already uses
+    command: azurite-blob --blobHost 0.0.0.0 --loose
+    ports: ["10010:10000"]
+    volumes: ["files:/data"]
+volumes:
+  db:
+  files:
