@@ -4,7 +4,10 @@ models/
 data/
 # call log (sizes and timings, written at run time)
 gateway/calls.jsonl
+calls.jsonl
 __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
+*.egg-info/
+.mypy_cache/

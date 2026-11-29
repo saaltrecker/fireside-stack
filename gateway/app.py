@@ -1,148 +1,291 @@
-"""Local gateway: serves, on one machine, the interfaces an application normally gets from cloud AI services.
+"""FastAPI application factory for the local AI gateway.
 
-It speaks the same HTTP shapes as the hosted services (Azure OpenAI chat and embeddings, Azure AI Language PII,
-Azure Translator, Azure Speech batch transcription), so an application can be pointed at it by changing endpoints,
-without code changes. Behind each interface runs an open model on local hardware.
+Serves common open interfaces (OpenAI Chat Completions, Responses subset,
+Embeddings, Audio Transcriptions + Jobs, Realtime Speech WebSocket, Presidio PII,
+LibreTranslate, Image Generations, plus /status, /healthz, and /admin/warm).
 
-Status per interface is reported at GET /status. Nothing here calls out to the internet at request time.
-Run: uvicorn app:app --port 8100   (settings via environment, see Settings)
+Run locally (with uvicorn's access log disabled so client IP addresses and paths
+are not printed to stdout):
+    uvicorn gateway.app:app --host 127.0.0.1 --port 8100 --no-access-log
+
+HTTP interface code never imports model libraries; all inference runs behind the
+engine interfaces in ``gateway.engines.base``.
 """
-import os, time, json, uuid, asyncio
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
-import httpx
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from gateway.config import ALL_JOBS, Settings
+from gateway.errors import GatewayError, error_style_for_path
+from gateway.logging import CallLogger
+from gateway.routes import chat, embeddings, images, pii, realtime, responses, system, transcriptions, translate
+from gateway.routes.embeddings import TiktokenDecoder, TokenDecoder
+from gateway.routes.realtime import RealtimeSessionManager
+from gateway.routes.transcriptions import TranscriptionJobManager
+from gateway.runtime import EngineRegistry
+
+_startup_logger = logging.getLogger("fireside.startup")
 
 
-class Settings:
-    llm_base = os.environ.get('FS_LLM_BASE', 'http://127.0.0.1:1234/v1')        # any OpenAI-compatible local server (LM Studio, llama.cpp, vLLM)
-    llm_model = os.environ.get('FS_LLM_MODEL', '')                                # empty: first model the server lists
-    embed_model = os.environ.get('FS_EMBED_MODEL', 'intfloat/multilingual-e5-large')
-    stt_model = os.environ.get('FS_STT_MODEL', 'small')
-    log = os.environ.get('FS_LOG', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'calls.jsonl'))
+def _job_for_path(path: str) -> str:
+    if path.startswith("/v1/chat") or path == "/v1/models":
+        return "chat"
+    if path.startswith("/v1/responses"):
+        return "responses"
+    if path.startswith("/v1/embeddings"):
+        return "embeddings"
+    if path.startswith("/v1/audio/transcription-jobs"):
+        return "transcription_job"
+    if path.startswith("/v1/audio/transcriptions"):
+        return "transcription"
+    if path.startswith("/v1/pii"):
+        return "pii"
+    if path.startswith(("/v1/translate", "/v1/detect", "/v1/languages")):
+        return "translation"
+    if path.startswith("/v1/images"):
+        return "images"
+    if path == "/status":
+        return "status"
+    if path == "/admin/warm":
+        return "admin_warm"
+    return "http"
 
 
-S = Settings()
-app = FastAPI(title='fireside-stack gateway')
-_state: dict[str, Any] = {}
+def _outcome_for_status(status_code: int) -> str:
+    if status_code < 400:
+        return "ok"
+    if status_code == 401:
+        return "unauthorized"
+    if status_code == 499:
+        return "cancelled"
+    if status_code == 501:
+        return "not_implemented"
+    if status_code == 503:
+        return "not_ready"
+    if status_code == 504:
+        return "timeout"
+    if 400 <= status_code < 500:
+        return "rejected"
+    return "error"
 
 
-def log(kind: str, **kw):
-    """One line per call: what was asked for, how long it took. No request content is stored."""
-    with open(S.log, 'a', encoding='utf8') as f:
-        f.write(json.dumps(dict(t=round(time.time(), 2), kind=kind, **kw)) + '\n')
+def _engine_label_for_job(registry: EngineRegistry, job: str) -> str:
+    if job in ALL_JOBS:
+        return registry.engine_label(job)
+    if job == "responses":
+        return registry.engine_label("chat")
+    if job == "transcription_job":
+        return registry.engine_label("transcription")
+    return "gateway"
 
 
-async def llm_model() -> str:
-    if S.llm_model:
-        return S.llm_model
-    if 'llm_model' not in _state:
-        async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.get(S.llm_base + '/models')
-            _state['llm_model'] = r.json()['data'][0]['id']
-    return _state['llm_model']
+class _CallLogMiddleware:
+    """Pure ASGI middleware ensuring every HTTP call (except /healthz) writes one call-log line.
+
+    Using a pure ASGI middleware instead of BaseHTTPMiddleware avoids wrapping ``receive``
+    in anyio task groups and waits for streaming bodies to finish before checking ``_call_logged``.
+    """
+
+    def __init__(self, app: ASGIApp, *, registry: EngineRegistry, call_logger: CallLogger) -> None:
+        self.app = app
+        self._registry = registry
+        self._call_logger = call_logger
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        state = scope.setdefault("state", {})
+        state["_call_logged"] = False
+        state["_error_code"] = None
+        t0 = time.monotonic()
+        state["_call_t0"] = t0
+        status_code = 500
+
+        async def _send_wrapper(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send_wrapper)
+        finally:
+            path = scope.get("path", "")
+            if not state.get("_call_logged", False) and path != "/healthz":
+                job = _job_for_path(path)
+                err_code = state.get("_error_code") or ("internal_error" if status_code == 500 else None)
+                self._call_logger.record(
+                    job=job,
+                    engine=_engine_label_for_job(self._registry, job),
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                    outcome=_outcome_for_status(status_code),
+                    status_code=status_code,
+                    error_code=err_code,
+                )
+                state["_call_logged"] = True
 
 
-# ---------------------------------------------------------------- language model (chat completions)
-DROP = ('reasoning_effort', 'reasoning', 'store', 'metadata', 'service_tier', 'prompt_cache_key', 'safety_identifier', 'user')
+def _format_error_payload(path: str, *, message: str, error_type: str, code: str) -> dict[str, Any]:
+    if error_style_for_path(path) == "flat":
+        return {"error": message, "code": code}
+    return {"error": {"message": message, "type": error_type, "code": code}}
 
 
-def adapt_chat(body: dict) -> dict:
-    """Hosted reasoning models take parameters a local server does not know. Translate what has an equivalent, drop the rest."""
-    b = {k: v for k, v in body.items() if k not in DROP}
-    if 'max_completion_tokens' in b:
-        b['max_tokens'] = b.pop('max_completion_tokens')
-    for m in b.get('messages', []):
-        if m.get('role') == 'developer':
-            m['role'] = 'system'
-    return b
+def create_app(
+    *,
+    settings: Settings | None = None,
+    registry: EngineRegistry | None = None,
+    token_decoder: TokenDecoder | None = None,
+) -> FastAPI:
+    """Create an isolated FastAPI gateway instance with its own settings and engine registry."""
+    cfg = settings if settings is not None else Settings.from_env()
+    reg = registry if registry is not None else EngineRegistry.from_settings(cfg)
+    call_logger = CallLogger(cfg.resolved_log_path())
+    decoder = token_decoder if token_decoder is not None else TiktokenDecoder(cache_dir=cfg.tiktoken_cache_dir)
+    job_manager = TranscriptionJobManager(cfg, reg, call_logger)
+    rt_manager = RealtimeSessionManager(cfg.realtime_max_sessions)
+
+    warm_offline = getattr(decoder, "warm_offline", None)
+    if callable(warm_offline):
+        async def _warm_tiktoken() -> None:
+            await asyncio.to_thread(warm_offline)
+
+        reg.set_post_warm_hook("embeddings", _warm_tiktoken)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        job_manager.recover_from_disk()
+        job_manager.start()
+        if cfg.warm_on_startup:
+            results = await reg.warm_all(timeout_s=cfg.warmup_timeout_s)
+            for job_name, info in results.items():
+                if not info["configured"]:
+                    continue
+                if info["warmed"]:
+                    _startup_logger.info("Startup warm-up succeeded for '%s' (%s).", job_name, info["engine"])
+                else:
+                    _startup_logger.warning("Startup warm-up failed for '%s': %s", job_name, info["error"])
+            reg.start_rewarm_loop()
+        try:
+            yield
+        finally:
+            await reg.stop_rewarm_loop()
+            await job_manager.stop()
+            await reg.close_all()
+
+    # Disable built-in /docs, /redoc, and /openapi.json so they neither bypass bearer auth
+    # nor load UI scripts from public CDNs.
+    application = FastAPI(
+        title="fireside-stack gateway",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    application.state.settings = cfg
+    application.state.registry = reg
+    application.state.call_logger = call_logger
+    application.state.token_decoder = decoder
+    application.state.transcription_jobs = job_manager
+    application.state.realtime_sessions = rt_manager
+    application.state.translate_semaphore = asyncio.Semaphore(cfg.translate_parallel)
+    application.add_middleware(_CallLogMiddleware, registry=reg, call_logger=call_logger)
+
+    @application.exception_handler(GatewayError)
+    async def _handle_gateway_error(request: Request, exc: GatewayError) -> JSONResponse:
+        request.state._error_code = exc.code
+        return exc.to_response()
+
+    @application.exception_handler(RequestValidationError)
+    async def _handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        request.state._error_code = "invalid_request"
+        msg = f"Invalid request: {exc.errors()[0].get('msg', 'validation failed') if exc.errors() else 'validation failed'}"
+        return JSONResponse(
+            _format_error_payload(
+                request.url.path,
+                message=msg,
+                error_type="invalid_request_error",
+                code="invalid_request",
+            ),
+            status_code=400,
+        )
+
+    @application.exception_handler(StarletteHTTPException)
+    async def _handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        code = f"http_{exc.status_code}"
+        request.state._error_code = code
+        msg = exc.detail if isinstance(exc.detail, str) else "Request failed."
+        return JSONResponse(
+            _format_error_payload(
+                request.url.path,
+                message=msg,
+                error_type="http_error",
+                code=code,
+            ),
+            status_code=exc.status_code,
+            headers=exc.headers,
+        )
+
+    @application.exception_handler(Exception)
+    async def _handle_unexpected(request: Request, _exc: Exception) -> JSONResponse:
+        if not getattr(request.state, "_call_logged", False) and request.url.path != "/healthz":
+            t0 = getattr(request.state, "_call_t0", time.monotonic())
+            job = _job_for_path(request.url.path)
+            eng_label = reg.engine_label(job) if job in ALL_JOBS else "gateway"
+            call_logger.record(
+                job=job,
+                engine=eng_label,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                outcome="error",
+                status_code=500,
+                error_code="internal_error",
+            )
+            request.state._call_logged = True
+        return JSONResponse(
+            _format_error_payload(
+                request.url.path,
+                message="Internal gateway error.",
+                error_type="internal_error",
+                code="internal_error",
+            ),
+            status_code=500,
+        )
+
+    application.include_router(system.public_router)
+    application.include_router(system.admin_router)
+    application.include_router(chat.router)
+    application.include_router(responses.router)
+    application.include_router(embeddings.router)
+    application.include_router(transcriptions.router)
+    application.include_router(realtime.router)
+    application.include_router(pii.router)
+    application.include_router(translate.router)
+    application.include_router(images.router)
+
+    return application
 
 
-async def chat(body: dict, deployment: str):
-    b = adapt_chat(body)
-    asked = b.get('model') or deployment
-    b['model'] = await llm_model()
-    t0 = time.time()
-    if b.get('stream'):
-        async def gen():
-            async with httpx.AsyncClient(timeout=None) as c:
-                async with c.stream('POST', S.llm_base + '/chat/completions', json=b) as r:
-                    async for chunk in r.aiter_bytes():
-                        yield chunk
-            log('chat', asked=asked, model=b['model'], stream=True, s=round(time.time() - t0, 2))
-        return StreamingResponse(gen(), media_type='text/event-stream')
-    async with httpx.AsyncClient(timeout=900) as c:
-        r = await c.post(S.llm_base + '/chat/completions', json=b)
-    j = r.json()
-    u = j.get('usage') or {}
-    log('chat', asked=asked, model=b['model'], s=round(time.time() - t0, 2), tokens_in=u.get('prompt_tokens'), tokens_out=u.get('completion_tokens'),
-        schema=bool(body.get('response_format')), tools=len(body.get('tools') or []), status=r.status_code)
-    if r.status_code == 200:
-        j['model'] = asked            # callers check the name they asked for
-    return JSONResponse(j, status_code=r.status_code)
+_default_app: FastAPI | None = None
 
 
-@app.post('/openai/deployments/{deployment}/chat/completions')      # Azure OpenAI shape
-async def azure_chat(deployment: str, req: Request):
-    return await chat(await req.json(), deployment)
-
-
-@app.post('/openai/v1/chat/completions')                            # Azure v1 and plain OpenAI shape
-@app.post('/v1/chat/completions')
-async def openai_chat(req: Request):
-    return await chat(await req.json(), '')
-
-
-# ---------------------------------------------------------------- embeddings
-def embedder():
-    if 'embed' not in _state:
-        from sentence_transformers import SentenceTransformer
-        _state['embed'] = SentenceTransformer(S.embed_model, device='cpu')
-    return _state['embed']
-
-
-def fit_dims(vec, dims):
-    """Callers may ask for a fixed size (deliberAIde's database columns hold 1536 numbers). A shorter local vector is padded with zeros,
-    which leaves cosine similarity between two local vectors unchanged; a longer one is cut and re-normalised."""
-    import numpy as np
-    v = np.asarray(vec, dtype='float32')
-    if dims and len(v) < dims:
-        v = np.concatenate([v, np.zeros(dims - len(v), dtype='float32')])
-    elif dims and len(v) > dims:
-        v = v[:dims]; v = v / (np.linalg.norm(v) or 1.0)
-    return v.tolist()
-
-
-async def embeddings(body: dict, deployment: str):
-    inp = body.get('input')
-    texts = [inp] if isinstance(inp, str) else list(inp)
-    t0 = time.time()
-    vecs = await asyncio.to_thread(lambda: embedder().encode(['query: ' + t for t in texts], normalize_embeddings=True))
-    dims = body.get('dimensions')
-    data = [dict(object='embedding', index=i, embedding=fit_dims(v, dims)) for i, v in enumerate(vecs)]
-    log('embeddings', asked=body.get('model') or deployment, model=S.embed_model, n=len(texts), dims=dims, s=round(time.time() - t0, 2))
-    return dict(object='list', data=data, model=body.get('model') or deployment, usage=dict(prompt_tokens=0, total_tokens=0))
-
-
-@app.post('/openai/deployments/{deployment}/embeddings')
-async def azure_embeddings(deployment: str, req: Request):
-    return await embeddings(await req.json(), deployment)
-
-
-@app.post('/openai/v1/embeddings')
-@app.post('/v1/embeddings')
-async def openai_embeddings(req: Request):
-    return await embeddings(await req.json(), '')
-
-
-# ---------------------------------------------------------------- status
-@app.get('/status')
-async def status():
-    out = dict(chat='not reachable', embeddings=S.embed_model + (' (loaded)' if 'embed' in _state else ' (loads on first call)'),
-               speech_to_text='not built yet', speaker_separation='not built yet', anonymisation='not built yet', translation='not built yet',
-               image_generation='not built yet')
-    try:
-        out['chat'] = await llm_model() + ' via ' + S.llm_base
-    except Exception as e:
-        out['chat'] = 'not reachable at %s (%s)' % (S.llm_base, type(e).__name__)
-    return out
+def __getattr__(name: str) -> Any:
+    """Create the module-level ASGI app lazily so importing ``create_app`` has no env side effects."""
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

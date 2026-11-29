@@ -1,0 +1,47 @@
+"""Optional bearer-token authentication for HTTP and WebSocket endpoints.
+
+Authentication is disabled when ``FS_API_KEY`` is empty (intended for localhost
+or a trusted local network only). When set, all routes except ``/healthz``
+require ``Authorization: Bearer <token>`` checked with constant-time comparison
+(FastAPI's built-in ``/docs``, ``/redoc``, and ``/openapi.json`` are disabled).
+"""
+from __future__ import annotations
+
+import hmac
+
+from fastapi import Request, WebSocket
+
+from gateway.errors import UnauthorizedError, error_style_for_path
+
+
+def verify_bearer_header(authorization: str | None, expected_token: str) -> bool:
+    """Return True if auth is disabled or the header matches the configured bearer token."""
+    if not expected_token:
+        return True
+    if not authorization:
+        return False
+    parts = authorization.split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    provided = parts[1].strip()
+    if not provided:
+        return False
+    try:
+        provided_bytes = provided.encode("latin-1")
+        expected_bytes = expected_token.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(provided_bytes, expected_bytes)
+
+
+async def require_auth(request: Request) -> None:
+    """FastAPI dependency enforcing bearer auth when ``settings.api_key`` is non-empty."""
+    expected: str = request.app.state.settings.api_key
+    if not verify_bearer_header(request.headers.get("authorization"), expected):
+        raise UnauthorizedError(style=error_style_for_path(request.url.path))
+
+
+def check_websocket_auth(websocket: WebSocket) -> bool:
+    """Return True if the WebSocket upgrade request satisfies configured bearer auth."""
+    expected: str = websocket.app.state.settings.api_key
+    return verify_bearer_header(websocket.headers.get("authorization"), expected)

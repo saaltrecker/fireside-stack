@@ -1,18 +1,18 @@
-# Everything an application needs besides the models: database with vector search, queue, file storage.
-# Ports are shifted so they do not collide with other local projects.
+# Optional local infrastructure containers: database with vector search, queue, file storage.
+# Ports are shifted so they do not collide with other local services.
 services:
   db:
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: deliberaide_v2
+      POSTGRES_DB: fireside
     ports: ["5440:5432"]
     volumes: ["db:/var/lib/postgresql/data"]
   queue:
     image: redis:7-alpine
     ports: ["6390:6379"]
   files:
-    image: mcr.microsoft.com/azure-storage/azurite     # open-source emulator of the blob storage interface the application already uses
+    image: mcr.microsoft.com/azure-storage/azurite     # open-source emulator of Azure Blob Storage
     command: azurite-blob --blobHost 0.0.0.0 --loose
     ports: ["10010:10000"]
     volumes: ["files:/data"]
