@@ -62,7 +62,18 @@ MODEL_TO_ENCODING: dict[str, str] = {
     "gpt-4o-mini": "o200k_base",
 }
 
-DEFAULT_PRELOAD_ENCODINGS: tuple[str, ...] = ("cl100k_base", "o200k_base")
+DEFAULT_PRELOAD_ENCODINGS: tuple[str, ...] = (
+    "cl100k_base",
+    "o200k_base",
+    "p50k_base",
+    "p50k_edit",
+    "r50k_base",
+    "gpt2",
+    "o200k_harmony",
+)
+
+# Process-wide lock around mutating tiktoken.load.read_file and os.environ['TIKTOKEN_CACHE_DIR'].
+_TIKTOKEN_LOAD_LOCK = threading.Lock()
 
 
 class TokenDecoder(Protocol):
@@ -104,8 +115,15 @@ class TiktokenDecoder:
 
     def _load_encoding_offline(self, encoding_name: str) -> Any:
         with self._lock:
-            if encoding_name in self._encodings:
-                return self._encodings[encoding_name]
+            existing = self._encodings.get(encoding_name)
+            if existing is not None:
+                return existing
+
+        with _TIKTOKEN_LOAD_LOCK:
+            with self._lock:
+                existing = self._encodings.get(encoding_name)
+                if existing is not None:
+                    return existing
             try:
                 import tiktoken  # type: ignore[import-untyped]
                 import tiktoken.load as tt_load  # type: ignore[import-untyped]
@@ -154,12 +172,23 @@ class TiktokenDecoder:
                     else:
                         os.environ["TIKTOKEN_CACHE_DIR"] = prev_cache_env
 
+        with self._lock:
             self._encodings[encoding_name] = enc
-            return enc
+        return enc
 
-    def warm_offline(self, encoding_names: Iterable[str] = DEFAULT_PRELOAD_ENCODINGS) -> list[str]:
+    def warm_offline(self, encoding_names: Iterable[str] | None = None) -> list[str]:
         """Preload locally cached encodings during warm-up without making network calls."""
-        for enc_name in encoding_names:
+        if encoding_names is None:
+            try:
+                import tiktoken  # type: ignore[import-untyped]
+
+                names_fn = getattr(tiktoken, "list_encoding_names", None)
+                names: Iterable[str] = list(names_fn()) if callable(names_fn) else DEFAULT_PRELOAD_ENCODINGS
+            except ImportError:
+                names = DEFAULT_PRELOAD_ENCODINGS
+        else:
+            names = encoding_names
+        for enc_name in names:
             try:
                 self._load_encoding_offline(enc_name)
             except GatewayError:
@@ -364,6 +393,20 @@ def _encode_base64_f32(vec: list[float]) -> str:
     return base64.b64encode(struct.pack(f"<{len(vec)}f", *vec)).decode("ascii")
 
 
+def _build_embedding_items(
+    vectors: list[list[float]],
+    dimensions: int | None,
+    info: EmbeddingInfo,
+    encoding_format: str,
+) -> list[dict[str, Any]]:
+    data_items: list[dict[str, Any]] = []
+    for idx, raw_vec in enumerate(vectors):
+        vec_f32 = _fit_and_cast_float32(raw_vec, dimensions, info)
+        emb_val: Any = _encode_base64_f32(vec_f32) if encoding_format == "base64" else vec_f32
+        data_items.append({"object": "embedding", "index": idx, "embedding": emb_val})
+    return data_items
+
+
 @router.get("/v1/embeddings/info")
 async def embeddings_info(request: Request) -> JSONResponse:
     registry: EngineRegistry = request.app.state.registry
@@ -531,12 +574,13 @@ async def create_embeddings(request: Request) -> JSONResponse:
                 f"Embedding engine returned {len(result.vectors)} vectors for {len(texts)} inputs."
             )
 
-        data_items: list[dict[str, Any]] = []
         out_dims = dimensions or info.dimensions
-        for idx, raw_vec in enumerate(result.vectors):
-            vec_f32 = _fit_and_cast_float32(raw_vec, dimensions, info)
-            emb_val: Any = _encode_base64_f32(vec_f32) if encoding_format == "base64" else vec_f32
-            data_items.append({"object": "embedding", "index": idx, "embedding": emb_val})
+        data_items = await run_with_deadline(
+            asyncio.to_thread(_build_embedding_items, result.vectors, dimensions, info, encoding_format),
+            deadline_s=_remaining(),
+            job="embeddings",
+            request=request,
+        )
 
         response_payload: dict[str, Any] = {
             "object": "list",

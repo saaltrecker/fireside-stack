@@ -203,9 +203,18 @@ class OpenAICompatibleChatEngine(ChatEngine):
                         created=int(item.get("created") or 0),
                     )
                 )
+        now = time.monotonic()
+        prev_ids = {m.id for m in self._known_models}
+        new_ids = {m.id for m in models}
+        expired = (
+            not self._known_models
+            or self._models_cache_ttl_s == 0.0
+            or (now - self._known_models_at) >= self._models_cache_ttl_s
+        )
         self._known_models = models
-        self._known_models_at = time.monotonic()
-        self._known_missing_models.clear()
+        self._known_models_at = now
+        if expired or new_ids != prev_ids:
+            self._known_missing_models.clear()
         return list(models)
 
     async def resolve_model(self, requested_model: str, timeout_s: float) -> str:
@@ -245,7 +254,7 @@ class OpenAICompatibleChatEngine(ChatEngine):
             msg = _extract_error_message(resp.content, resp.status_code)
             if resp.status_code == 503:
                 raise UpstreamUnavailableError(msg, code="upstream_unavailable")
-            mapped_status = 502 if (resp.status_code >= 500 or resp.status_code < 400) else resp.status_code
+            mapped_status = resp.status_code if resp.status_code in (400, 413, 422, 429) else 502
             raise UpstreamResponseError(msg, status_code=mapped_status, code="upstream_http_error")
 
         try:
@@ -276,7 +285,7 @@ class OpenAICompatibleChatEngine(ChatEngine):
             msg = _extract_error_message(body, resp.status_code)
             if resp.status_code == 503:
                 raise UpstreamUnavailableError(msg, code="upstream_unavailable")
-            mapped_status = 502 if (resp.status_code >= 500 or resp.status_code < 400) else resp.status_code
+            mapped_status = resp.status_code if resp.status_code in (400, 413, 422, 429) else 502
             raise UpstreamResponseError(msg, status_code=mapped_status, code="upstream_http_error")
 
         try:

@@ -474,3 +474,330 @@ def test_transcription_503_before_warmup(tmp_path: Path) -> None:
         )
         assert r_job.status_code == 503
         assert r_job.headers["retry-after"] == "9"
+
+
+def test_job_engine_cancelled_error_fails_job_without_killing_worker(tmp_path: Path) -> None:
+    """An engine-raised CancelledError must mark the job failed/engine_error and keep the worker alive."""
+    class _CancelOnceEngine(TranscriptionEngine):
+        def __init__(self) -> None:
+            self.calls = 0
+            self.job1_entered = threading.Event()
+            self._loop: asyncio.AbstractEventLoop | None = None
+            self._release: asyncio.Event | None = None
+
+        @property
+        def engine_label(self) -> str:
+            return "fake engine"
+
+        @property
+        def is_fake(self) -> bool:
+            return True
+
+        async def warm(self, timeout_s: float) -> None:
+            return None
+
+        async def health(self, timeout_s: float) -> EngineHealth:
+            return EngineHealth(healthy=True, model="cancel-once-1")
+
+        def release_job1(self) -> None:
+            if self._loop is not None and self._release is not None:
+                self._loop.call_soon_threadsafe(self._release.set)
+
+        async def transcribe_chunks(self, request: TranscriptionRequest) -> AsyncIterator[TranscriptionChunk]:
+            self.calls += 1
+            if self.calls == 1:
+                self._loop = asyncio.get_running_loop()
+                self._release = asyncio.Event()
+                self.job1_entered.set()
+                await self._release.wait()
+                raise asyncio.CancelledError("engine internal task cancelled")
+            yield TranscriptionChunk(
+                chunk_index=0,
+                total_chunks=1,
+                audio_duration_s=1.0,
+                segments=[TranscriptSegment(id=0, start_s=0.0, end_s=1.0, text="Second job ok", language="en")],
+                language="en",
+                model="cancel-once-1",
+            )
+
+    eng = _CancelOnceEngine()
+    app = build_app(tmp_path, engines={"transcription": eng})
+    with TestClient(app) as client:
+        j1 = client.post(
+            "/v1/audio/transcription-jobs",
+            files={"file": ("j1.wav", _sample_audio_bytes(1), "audio/wav")},
+        ).json()["id"]
+        assert eng.job1_entered.wait(timeout=2.0)
+
+        # Queue job 2 BEFORE releasing job 1 so job 2 depends on the existing worker surviving.
+        j2 = client.post(
+            "/v1/audio/transcription-jobs",
+            files={"file": ("j2.wav", _sample_audio_bytes(1), "audio/wav")},
+        ).json()["id"]
+        eng.release_job1()
+
+        st1 = {}
+        for _ in range(40):
+            st1 = client.get(f"/v1/audio/transcription-jobs/{j1}").json()
+            if st1["status"] in ("failed", "cancelled", "succeeded"):
+                break
+            time.sleep(0.01)
+        assert st1["status"] == "failed", f"Job 1 should be failed, got {st1}"
+        assert st1["error"]["code"] == "engine_error"
+
+        st2 = {}
+        for _ in range(40):
+            st2 = client.get(f"/v1/audio/transcription-jobs/{j2}").json()
+            if st2["status"] in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.01)
+        assert st2["status"] == "succeeded", f"Queued job 2 never completed; worker died: {st2}"
+
+    logs = [
+        json.loads(line)
+        for line in (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    worker_err_logs = [r for r in logs if r.get("job") == "transcription_job" and r.get("error_code") == "engine_error"]
+    assert len(worker_err_logs) == 1
+    assert worker_err_logs[0]["outcome"] == "error"
+
+
+def test_job_cancellation_honours_cleanup_grace_and_removes_audio(tmp_path: Path) -> None:
+    """Cancelling a running job must give engine cleanup its grace period, prevent overlap, and delete audio.bin."""
+    class _SlowCleanupEngine(TranscriptionEngine):
+        def __init__(self) -> None:
+            self.calls = 0
+            self.chunk2_started = threading.Event()
+            self.cleanup_finished = False
+            self.overlap_detected = False
+
+        @property
+        def engine_label(self) -> str:
+            return "fake engine"
+
+        @property
+        def is_fake(self) -> bool:
+            return True
+
+        async def warm(self, timeout_s: float) -> None:
+            return None
+
+        async def health(self, timeout_s: float) -> EngineHealth:
+            return EngineHealth(healthy=True, model="slow-cleanup-1")
+
+        async def transcribe_chunks(self, request: TranscriptionRequest) -> AsyncIterator[TranscriptionChunk]:
+            self.calls += 1
+            if self.calls == 1:
+                fh = open(request.audio_path, "rb")
+                try:
+                    yield TranscriptionChunk(
+                        chunk_index=0,
+                        total_chunks=3,
+                        audio_duration_s=3.0,
+                        segments=[TranscriptSegment(id=0, start_s=0.0, end_s=1.0, text="First", language="en")],
+                        language="en",
+                        model="slow-cleanup-1",
+                    )
+                    self.chunk2_started.set()
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    # Simulate 150 ms async teardown while still holding audio.bin open (exceeds old 50 ms step).
+                    await asyncio.sleep(0.15)
+                    self.cleanup_finished = True
+                    raise
+                finally:
+                    fh.close()
+            else:
+                if not self.cleanup_finished:
+                    self.overlap_detected = True
+                yield TranscriptionChunk(
+                    chunk_index=0,
+                    total_chunks=1,
+                    audio_duration_s=1.0,
+                    segments=[TranscriptSegment(id=0, start_s=0.0, end_s=1.0, text="Second", language="en")],
+                    language="en",
+                    model="slow-cleanup-1",
+                )
+
+    eng = _SlowCleanupEngine()
+    app = build_app(tmp_path, engines={"transcription": eng})
+    with TestClient(app) as client:
+        j1 = client.post(
+            "/v1/audio/transcription-jobs",
+            files={"file": ("j1.wav", _sample_audio_bytes(1), "audio/wav")},
+        ).json()["id"]
+        assert eng.chunk2_started.wait(timeout=2.0)
+
+        j2 = client.post(
+            "/v1/audio/transcription-jobs",
+            files={"file": ("j2.wav", _sample_audio_bytes(1), "audio/wav")},
+        ).json()["id"]
+
+        r_del = client.delete(f"/v1/audio/transcription-jobs/{j1}")
+        assert r_del.status_code == 200
+        assert r_del.json()["status"] == "cancelled"
+
+        st2 = {}
+        for _ in range(100):
+            st2 = client.get(f"/v1/audio/transcription-jobs/{j2}").json()
+            if st2["status"] in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.01)
+
+        assert eng.cleanup_finished is True
+        assert eng.overlap_detected is False
+        assert not (tmp_path / "data" / "transcription_jobs" / j1 / "audio.bin").exists()
+        assert st2["status"] == "succeeded"
+
+
+def test_malformed_multipart_body_returns_400(tmp_path: Path) -> None:
+    """Malformed multipart/form-data bodies must return HTTP 400 instead of 500."""
+    app = build_app(tmp_path, engines={"transcription": FakeTranscriptionEngine()})
+    bad_body = b"--abc\r\nBadHeaderNoColon\r\n\r\ndata\r\n--abc--\r\n"
+    headers = {"Content-Type": "multipart/form-data; boundary=abc"}
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        r_sync = client.post("/v1/audio/transcriptions", content=bad_body, headers=headers)
+        assert r_sync.status_code == 400
+        r_job = client.post("/v1/audio/transcription-jobs", content=bad_body, headers=headers)
+        assert r_job.status_code == 400
+
+
+def test_transcription_strict_form_validation_and_many_phrase_fields(tmp_path: Path) -> None:
+    """Repeated file, file in text field, speaker bounds without diarize, invalid display_name, and >64 phrase_list fields."""
+    eng = FakeTranscriptionEngine()
+    app = build_app(tmp_path, engines={"transcription": eng})
+    sample = _sample_audio_bytes(1)
+
+    with TestClient(app) as client:
+        # 1. Repeated 'file' part rejected with 400.
+        r_dup_file = client.post(
+            "/v1/audio/transcriptions",
+            files=[
+                ("file", ("a.wav", sample, "audio/wav")),
+                ("file", ("b.wav", sample, "audio/wav")),
+            ],
+        )
+        assert r_dup_file.status_code == 400
+        assert r_dup_file.json()["error"]["code"] == "duplicate_field"
+
+        # 2. File part sent under a text field name rejected with 400.
+        r_file_in_text = client.post(
+            "/v1/audio/transcriptions",
+            files=[
+                ("file", ("a.wav", sample, "audio/wav")),
+                ("language", ("lang.txt", b"en", "text/plain")),
+            ],
+        )
+        assert r_file_in_text.status_code == 400
+
+        # 3. min_speakers / max_speakers without diarize=true rejected with 400.
+        r_min_nodiar = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("a.wav", sample, "audio/wav")},
+            data={"response_format": "verbose_json", "min_speakers": "2"},
+        )
+        assert r_min_nodiar.status_code == 400
+        assert r_min_nodiar.json()["error"]["code"] == "incompatible_options"
+
+        r_max_nodiar = client.post(
+            "/v1/audio/transcription-jobs",
+            files={"file": ("a.wav", sample, "audio/wav")},
+            data={"max_speakers": "4"},
+        )
+        assert r_max_nodiar.status_code == 400
+        assert r_max_nodiar.json()["error"]["code"] == "incompatible_options"
+
+        # 4. display_name on sync route rejected with 400.
+        r_sync_name = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("a.wav", sample, "audio/wav")},
+            data={"display_name": "council"},
+        )
+        assert r_sync_name.status_code == 400
+        assert r_sync_name.json()["error"]["code"] == "unsupported_field"
+
+        # 5. Over-long display_name (>120 chars) on job route rejected with 400 (never silently truncated).
+        r_long_name = client.post(
+            "/v1/audio/transcription-jobs",
+            files={"file": ("a.wav", sample, "audio/wav")},
+            data={"display_name": "x" * 121},
+        )
+        assert r_long_name.status_code == 400
+
+        # 6. Repeated single text field rejected with 400 duplicate_field.
+        r_dup_lang = client.post(
+            "/v1/audio/transcriptions",
+            files=[
+                ("file", ("a.wav", sample, "audio/wav")),
+                ("language", (None, "de")),
+                ("language", (None, "en")),
+            ],
+        )
+        assert r_dup_lang.status_code == 400
+        assert r_dup_lang.json()["error"]["code"] == "duplicate_field"
+
+        # 7. More than 64 repeated phrase_list fields (documented up to 500) succeed and merge cleanly.
+        phrases = [f"term_{i}" for i in range(70)]
+        r_many = client.post(
+            "/v1/audio/transcriptions",
+            files=[("file", ("a.wav", sample, "audio/wav"))]
+            + [("phrase_list", (None, p)) for p in phrases]
+            + [("candidate_languages", (None, "de")), ("candidate_languages", (None, "en"))],
+        )
+        assert r_many.status_code == 200
+        assert eng.last_request is not None
+        assert len(eng.last_request.phrase_list) == 70
+        assert eng.last_request.candidate_languages == ["de", "en"]
+
+
+def test_sync_engine_error_queued_cancel_and_queued_shutdown(tmp_path: Path) -> None:
+    """Sync engine error returns 502; queued jobs cancel cleanly and are cleaned up on shutdown."""
+    # 1. Sync engine error returns 502 and deletes temp audio.
+    fail_eng = _GatedTranscriptionEngine(fail_on_chunk_1=True)
+    app_sync_err = build_app(tmp_path / "sync_err", engines={"transcription": fail_eng})
+    with TestClient(app_sync_err) as client:
+        r_err = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("err.wav", _sample_audio_bytes(1), "audio/wav")},
+        )
+        assert r_err.status_code == 502
+        assert r_err.json()["error"]["code"] == "engine_error"
+    tmp_dir = tmp_path / "sync_err" / "data" / "tmp"
+    assert not tmp_dir.exists() or list(tmp_dir.iterdir()) == []
+
+    # 2. Cancelling a queued job while job 1 is running removes its audio and skips running it.
+    eng_q = _GatedTranscriptionEngine()
+    app_q = build_app(tmp_path / "queued", engines={"transcription": eng_q})
+    with TestClient(app_q) as client:
+        j1 = client.post(
+            "/v1/audio/transcription-jobs",
+            files={"file": ("j1.wav", _sample_audio_bytes(1), "audio/wav")},
+        ).json()["id"]
+        assert eng_q.chunk2_started.wait(timeout=2.0)
+
+        r_j2 = client.post(
+            "/v1/audio/transcription-jobs",
+            files={"file": ("j2.wav", _sample_audio_bytes(1), "audio/wav")},
+        )
+        assert r_j2.status_code == 201
+        assert r_j2.json()["status"] == "queued"
+        j2 = r_j2.json()["id"]
+
+        r_cancel_q = client.delete(f"/v1/audio/transcription-jobs/{j2}")
+        assert r_cancel_q.status_code == 200
+        assert r_cancel_q.json()["status"] == "cancelled"
+        assert not (tmp_path / "queued" / "data" / "transcription_jobs" / j2 / "audio.bin").exists()
+
+        # Queue a third job and let graceful shutdown clean it up while still queued.
+        j3 = client.post(
+            "/v1/audio/transcription-jobs",
+            files={"file": ("j3.wav", _sample_audio_bytes(1), "audio/wav")},
+        ).json()["id"]
+
+    j3_dir = tmp_path / "queued" / "data" / "transcription_jobs" / j3
+    assert not (j3_dir / "audio.bin").exists()
+    j3_meta = json.loads((j3_dir / "job.json").read_text(encoding="utf-8"))
+    assert j3_meta["status"] == "failed"
+    assert j3_meta["error"]["code"] == "interrupted_by_shutdown"

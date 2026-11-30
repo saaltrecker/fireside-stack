@@ -343,3 +343,176 @@ def test_pii_deadline_and_503_before_warmup(tmp_path: Path) -> None:
         r_cold = client.post("/v1/pii/analyze", json={"text": "Anna Schmidt", "language": "de"})
         assert r_cold.status_code == 503
         assert r_cold.headers["retry-after"] == "3"
+
+
+def test_merge_same_type_partial_and_chained_overlaps_do_not_drop_detections() -> None:
+    """Same-type merge must never lose detections that overlap nothing that survives."""
+    # 1. Chained same-type overlap: [0, 10) does not touch [18, 30) and must survive.
+    chained = merge_chunk_entities(
+        [
+            PIIEntity(entity_type="PERSON", start=0, end=10, score=0.90),
+            PIIEntity(entity_type="PERSON", start=8, end=20, score=0.95),
+            PIIEntity(entity_type="PERSON", start=18, end=30, score=0.99),
+        ]
+    )
+    covered_chained = {i for e in chained for i in range(e.start, e.end)}
+    assert covered_chained == set(range(0, 30))
+    assert any(e.start == 0 and e.end >= 10 for e in chained)
+
+    # 2. Inner high-score span [10, 20) must remain covered even when outer [0, 100) overlaps [90, 120).
+    nested_partial = merge_chunk_entities(
+        [
+            PIIEntity(entity_type="PERSON", start=0, end=100, score=0.30),
+            PIIEntity(entity_type="PERSON", start=10, end=20, score=0.99),
+            PIIEntity(entity_type="PERSON", start=90, end=120, score=0.50),
+        ]
+    )
+    covered_nested = {i for e in nested_partial for i in range(e.start, e.end)}
+    assert set(range(10, 20)).issubset(covered_nested)
+    assert covered_nested == set(range(0, 120))
+
+    # 3. Plain two-span partial overlap of the same type must not leave [0, 8) unflagged.
+    two_span = merge_chunk_entities(
+        [
+            PIIEntity(entity_type="PERSON", start=0, end=10, score=0.90),
+            PIIEntity(entity_type="PERSON", start=8, end=20, score=0.95),
+        ]
+    )
+    covered_two = {i for e in two_span for i in range(e.start, e.end)}
+    assert covered_two == set(range(0, 20))
+
+
+def test_anonymize_overlap_hiding_operator_prevents_clear_text_leaks(tmp_path: Path) -> None:
+    """Any span submitted with a hiding operator must be hidden in full, even when keep or partial mask overlaps it."""
+    app = build_app(tmp_path, engines={"pii": FakePIIEngine()})
+    with TestClient(app) as client:
+        # 1. Nested overlap: outer URL uses 'keep', inner EMAIL_ADDRESS uses 'redact'.
+        url_text = "Visit https://user@example.org/profile now."
+        r1 = client.post(
+            "/v1/pii/anonymize",
+            json={
+                "text": url_text,
+                "analyzer_results": [
+                    {"entity_type": "URL", "start": 6, "end": 38, "score": 0.99},
+                    {"entity_type": "EMAIL_ADDRESS", "start": 14, "end": 30, "score": 0.90},
+                ],
+                "anonymizers": {
+                    "URL": {"type": "keep"},
+                    "EMAIL_ADDRESS": {"type": "redact"},
+                },
+            },
+        )
+        assert r1.status_code == 200
+        assert "user@example.org" not in r1.json()["text"]
+
+        # 2. Nested overlap: outer URL uses partial mask (4 chars), inner EMAIL_ADDRESS uses 'redact'.
+        r2 = client.post(
+            "/v1/pii/anonymize",
+            json={
+                "text": url_text,
+                "analyzer_results": [
+                    {"entity_type": "URL", "start": 6, "end": 38, "score": 0.99},
+                    {"entity_type": "EMAIL_ADDRESS", "start": 14, "end": 30, "score": 0.90},
+                ],
+                "anonymizers": {
+                    "URL": {"type": "mask", "masking_char": "*", "chars_to_mask": 4},
+                    "EMAIL_ADDRESS": {"type": "redact"},
+                },
+            },
+        )
+        assert r2.status_code == 200
+        assert "user@example.org" not in r2.json()["text"]
+
+        # 3. Partial overlap: higher-score ORGANIZATION uses 'keep', lower-score PERSON uses 'replace'.
+        partial_text = "Prefix SECRET_PART_ONE_TWO suffix"
+        r3 = client.post(
+            "/v1/pii/anonymize",
+            json={
+                "text": partial_text,
+                "analyzer_results": [
+                    {"entity_type": "PERSON", "start": 7, "end": 18, "score": 0.90},
+                    {"entity_type": "ORGANIZATION", "start": 14, "end": 26, "score": 0.95},
+                ],
+                "anonymizers": {
+                    "PERSON": {"type": "replace", "new_value": "[HIDDEN]"},
+                    "ORGANIZATION": {"type": "keep"},
+                },
+            },
+        )
+        assert r3.status_code == 200
+        assert "SECRET_PART" not in r3.json()["text"]
+
+        # 4. Partial overlap: PERSON uses full-for-span from_end mask (10 chars) + higher-score ORG uses 'keep'.
+        mask_text = "0123456789ABCDEFGHIJ tail"
+        r4 = client.post(
+            "/v1/pii/anonymize",
+            json={
+                "text": mask_text,
+                "analyzer_results": [
+                    {"entity_type": "PERSON", "start": 0, "end": 10, "score": 0.80},
+                    {"entity_type": "ORGANIZATION", "start": 8, "end": 20, "score": 0.95},
+                ],
+                "anonymizers": {
+                    "PERSON": {"type": "mask", "masking_char": "*", "chars_to_mask": 10, "from_end": True},
+                    "ORGANIZATION": {"type": "keep"},
+                },
+            },
+        )
+        assert r4.status_code == 200
+        assert "0123456789" not in r4.json()["text"]
+        assert r4.json()["text"].startswith("*" * 20)
+
+        # 5. Chained overlap: middle highest-score ORG uses 'keep', flanked by PERSON 'replace' and LOCATION 'redact'.
+        chain_text = "AAAAAAAAAA1111111111BBBBBBBBBB end"
+        r5 = client.post(
+            "/v1/pii/anonymize",
+            json={
+                "text": chain_text,
+                "analyzer_results": [
+                    {"entity_type": "PERSON", "start": 0, "end": 10, "score": 0.50},
+                    {"entity_type": "ORGANIZATION", "start": 8, "end": 20, "score": 0.95},
+                    {"entity_type": "LOCATION", "start": 18, "end": 30, "score": 0.70},
+                ],
+                "anonymizers": {
+                    "PERSON": {"type": "replace", "new_value": "[P]"},
+                    "ORGANIZATION": {"type": "keep"},
+                    "LOCATION": {"type": "redact"},
+                },
+            },
+        )
+        assert r5.status_code == 200
+        assert "AAAA" not in r5.json()["text"]
+        assert "BBBB" not in r5.json()["text"]
+
+        # 6. Chained overlap where all spans use partial mask: full union must be masked without clear-text leak.
+        r6 = client.post(
+            "/v1/pii/anonymize",
+            json={
+                "text": chain_text,
+                "analyzer_results": [
+                    {"entity_type": "PERSON", "start": 0, "end": 10, "score": 0.50},
+                    {"entity_type": "ORGANIZATION", "start": 8, "end": 20, "score": 0.95},
+                    {"entity_type": "LOCATION", "start": 18, "end": 30, "score": 0.70},
+                ],
+                "anonymizers": {
+                    "DEFAULT": {"type": "mask", "masking_char": "*", "chars_to_mask": 4},
+                },
+            },
+        )
+        assert r6.status_code == 200
+        assert r6.json()["text"] == ("*" * 30) + " end"
+
+        # 7. Overlap where every span explicitly uses 'keep' preserves the text unchanged.
+        r7 = client.post(
+            "/v1/pii/anonymize",
+            json={
+                "text": url_text,
+                "analyzer_results": [
+                    {"entity_type": "URL", "start": 6, "end": 38, "score": 0.96},
+                    {"entity_type": "EMAIL_ADDRESS", "start": 14, "end": 30, "score": 0.99},
+                ],
+                "anonymizers": {"DEFAULT": {"type": "keep"}},
+            },
+        )
+        assert r7.status_code == 200
+        assert r7.json()["text"] == url_text

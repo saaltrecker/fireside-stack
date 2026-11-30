@@ -6,7 +6,7 @@ The HTTP and WebSocket interface layer is decoupled from model runtimes through 
 
 ## Current implementation status
 
-> **Verification status:** The gateway code and offline test suite have been reviewed against the installed library sources (Python 3.11, FastAPI 0.128, Starlette 0.50, anyio 4.12, Pydantic 2.x, httpx 0.28, jsonschema 4.25, tiktoken 0.11, uvicorn 0.31), but have not yet been executed in a live run. Example model names and token counts in this document are illustrative.
+> **Verification status:** The gateway code and offline test suite have been executed against the deterministic stand-in engines (Python 3.11, FastAPI 0.128, Starlette 0.50, Pydantic 2.x, httpx 0.28, jsonschema 4.25, tiktoken 0.11, uvicorn 0.31/0.40). Real local model engines beyond the OpenAI-compatible HTTP chat forwarder have not been integrated or benchmarked yet. Example model names and token counts in this document are illustrative.
 
 ### Implemented now
 
@@ -33,9 +33,9 @@ The HTTP and WebSocket interface layer is decoupled from model runtimes through 
 
 ## Network, warm-up, and security guarantees
 
-- **No downloads or model loading inside requests:** Engines start and warm up during gateway startup (when `FS_WARM_ON_STARTUP=true`) or via an explicit `POST /admin/warm`. If a configured engine fails initial startup warm-up while `FS_WARM_ON_STARTUP=true`, the gateway retries warm-up automatically in the background every `FS_RETRY_AFTER_S` seconds and answers HTTP `503` with `Retry-After` until warm-up succeeds. For `FS_CHAT_ENGINE=upstream`, `warm()` checks `GET /models` and sends a 1-token `/chat/completions` probe so the resolved model is loaded and serving before traffic is accepted (operators using LM Studio should also disable idle model auto-unload so models are not evicted between requests). `GET /status` probes `GET /models` without running inference.
-- **No outbound internet requests at request time:** Transcription endpoints accept multipart uploads only (no URL fetching). JSON Schema validation uses an empty offline `referencing.Registry()` and rejects any external `$ref` with HTTP `400`. `tiktoken` token-ID encodings are loaded offline during warm-up and block HTTP downloads. FastAPI's built-in `/docs`, `/redoc`, and `/openapi.json` endpoints (which load assets from public CDNs) are disabled. `OpenAICompatibleChatEngine` uses `httpx.AsyncClient(trust_env=False)` so system or environment proxies are ignored; the only outbound network calls made at request time are directly to the operator-configured `FS_LLM_BASE` address when `FS_CHAT_ENGINE=upstream`.
-- **Call log:** One JSON line per HTTP call (excluding `/healthz` liveness probes), per WebSocket session, and per asynchronous transcription job run is written to `FS_LOG_PATH` with timestamp, job, engine label, numeric size counts, duration in milliseconds, outcome, status code (plus `ws_close_code` on WebSocket sessions), and short machine error code. Request text, response text, file names, query strings, and IP addresses are never written to `FS_LOG_PATH`. **Note:** `uvicorn`'s own console access log prints client IP addresses and paths unless `--no-access-log` is passed, so always pass `--no-access-log` as shown below.
+- **No downloads or model loading inside requests:** Engines start and warm up during gateway startup (when `FS_WARM_ON_STARTUP=true`) or via an explicit `POST /admin/warm`. If a configured engine fails initial startup warm-up while `FS_WARM_ON_STARTUP=true`, the gateway retries warm-up automatically in the background every `FS_RETRY_AFTER_S` seconds and answers HTTP `503` with `Retry-After` until warm-up succeeds. For `FS_CHAT_ENGINE=upstream`, `warm()` checks `GET /models` and sends a 1-token `/chat/completions` probe against `FS_LLM_MODEL` (or the first non-embedding model from `/models` when unset) so that model is loaded and serving before traffic is accepted. If an upstream server lists unloaded models at `/models` (for example LM Studio with just-in-time loading), set `FS_LLM_MODEL` to the single model to serve and disable just-in-time loading and idle model auto-unload so request-time calls do not load or evict models. `GET /status` probes `GET /models` without running inference.
+- **No outbound internet requests at request time:** Transcription endpoints accept multipart uploads only (no URL fetching). JSON Schema validation uses an empty offline `referencing.Registry()` and rejects external `$ref`/`$dynamicRef`/`$recursiveRef` URIs and unresolvable local references with HTTP `400`. `tiktoken` token-ID encodings are loaded offline during warm-up and block HTTP downloads. FastAPI's built-in `/docs`, `/redoc`, and `/openapi.json` endpoints (which load assets from public CDNs) are disabled. `OpenAICompatibleChatEngine` uses `httpx.AsyncClient(trust_env=False)` so system or environment proxies are ignored; the only outbound network calls made at request time are directly to the operator-configured `FS_LLM_BASE` address when `FS_CHAT_ENGINE=upstream`.
+- **Call log:** One JSON line per HTTP call (excluding `/healthz` liveness probes), per WebSocket session, and per asynchronous transcription job run is written to `FS_LOG_PATH` with timestamp, job, engine label, numeric size counts, duration in milliseconds, outcome, status code (plus `ws_close_code` on WebSocket sessions), and short machine error code. Request text, response text, file names, query strings, and IP addresses are never written to `FS_LOG_PATH`. **Note:** `uvicorn`'s console access log prints client IP addresses and paths unless `--no-access-log` is passed, and `uvicorn`'s `uvicorn.error` logger also prints WebSocket handshake client addresses and request paths at `INFO` level. Always pass `--no-access-log --log-level warning` as shown below.
 - **Authentication:** Optional ASCII bearer token via `FS_API_KEY`. Authentication is **off by default**; the default is intended for `127.0.0.1` or a trusted local network only. Set `FS_API_KEY` before exposing the port beyond localhost. When set, every route except `/healthz` requires `Authorization: Bearer <token>` (`/docs`, `/redoc`, and `/openapi.json` are disabled). Unauthorized WebSocket upgrades are rejected before handshake acceptance, which real ASGI servers (`uvicorn`) return as HTTP `403 Forbidden` (Starlette's `TestClient` surfaces the pre-accept close as `WebSocketDisconnect(code=1008)`). Standard browser `WebSocket` APIs cannot set an `Authorization` header; browser clients must connect through an authenticating same-origin proxy.
 
 ## Quick start (development with fake engines)
@@ -45,21 +45,21 @@ Requires **Python 3.10+** (traced against Python 3.11).
 Bash / Linux / macOS:
 ```bash
 pip install -r requirements.txt
-FS_ENGINES=fake uvicorn gateway.app:app --host 127.0.0.1 --port 8100 --no-access-log
+FS_ENGINES=fake uvicorn gateway.app:app --host 127.0.0.1 --port 8100 --no-access-log --log-level warning
 ```
 
 PowerShell (Windows):
 ```powershell
 pip install -r requirements.txt
 $env:FS_ENGINES = "fake"
-uvicorn gateway.app:app --host 127.0.0.1 --port 8100 --no-access-log
+uvicorn gateway.app:app --host 127.0.0.1 --port 8100 --no-access-log --log-level warning
 ```
 
 To forward chat and `/v1/responses` to a running local `llama-server` while keeping fake engines for the other jobs:
 
 ```bash
 FS_ENGINES=fake FS_CHAT_ENGINE=upstream FS_LLM_BASE=http://127.0.0.1:8080/v1 \
-  uvicorn gateway.app:app --host 127.0.0.1 --port 8100 --no-access-log
+  uvicorn gateway.app:app --host 127.0.0.1 --port 8100 --no-access-log --log-level warning
 ```
 
 `compose.yaml` provides optional local infrastructure containers (PostgreSQL with pgvector, Redis, and Azurite) on non-default ports for application integration testing.
@@ -73,7 +73,7 @@ OpenAI Chat Completions shape supporting streaming (`stream: true`) and non-stre
 - Enforces a per-request deadline (`FS_CHAT_DEADLINE_S`, or a shorter finite `X-Request-Deadline-Seconds` header) and propagates cancellation upstream on timeout or client disconnect.
 - Strips reasoning output (`reasoning_content`, `reasoning`, and `<think>`, `<thinking>`, `<reasoning>`, `<thought>` tags in any letter case, including unclosed tags) out of `content`. In non-streaming responses, an orphan closing tag (such as `</think>` when the upstream template injected the opening tag) retroactively moves preceding text to `reasoning_content`; in streaming responses, the orphan closing tag itself is removed while text already streamed earlier cannot be recalled.
 - Empty completions (including reasoning-only outputs): non-streaming calls and streams that close before emitting any chunk return HTTP `502` (`code: "empty_completion"`); streams that have already committed HTTP `200` and finish with no visible text or tool calls emit an in-band SSE error event (`code: "empty_completion"`) before `[DONE]`. In-band upstream `{"error": ...}` stream chunks are treated as errors rather than successes.
-- Validates non-streaming `json_schema` outputs strictly offline with `jsonschema` (schemas are validated up front before calling the upstream model; external `$ref` URIs return HTTP `400`), retries **once** with the validation error, and returns HTTP `502` (`code: "schema_validation_failed"`) if the second attempt still fails.
+- Validates non-streaming `json_schema` outputs strictly offline with `jsonschema` (schemas are compiled and checked up front before calling the upstream model; external `$ref`/`$dynamicRef`/`$recursiveRef` URIs, unresolvable local `#` references, and invalid `$schema` declarations return HTTP `400`), retries **once** with the validation error, and returns HTTP `502` (`code: "schema_validation_failed"`) if the second attempt still fails.
 - Validates non-streaming tool calls against declared tools (name in declared `tools`, `tool_choice` honoured including `"none"`, arguments parsing to a JSON object), sends an error back to the model **once**, and returns HTTP `502` (`code: "invalid_tool_call"`) on a second failure.
 
 Request (illustrative):
@@ -198,11 +198,11 @@ Response (`200 OK`, illustrative):
 
 OpenAI Embeddings shape accepting a non-empty string, non-empty list of non-empty strings, non-empty list of non-negative integer token IDs, or non-empty list of token-ID lists. Unknown request fields return HTTP `400`.
 
-- Token-ID inputs are decoded offline using the `tiktoken` encoding for the requested `model` name (for example `cl100k_base` for `text-embedding-3-large`). Encodings are preloaded from local cache during warm-up (in a worker thread) and reported under `token_id_encodings` by `GET /v1/embeddings/info`. To populate `FS_TIKTOKEN_CACHE_DIR` once on an online machine, run:
+- Token-ID inputs are decoded offline using the `tiktoken` encoding for the requested `model` name (for example `cl100k_base` for `text-embedding-3-large`). All locally cached `tiktoken` encodings are preloaded during warm-up (in a worker thread) and reported under `token_id_encodings` by `GET /v1/embeddings/info`. To populate `FS_TIKTOKEN_CACHE_DIR` once on an online machine, run:
   ```bash
   TIKTOKEN_CACHE_DIR=./tiktoken-cache python -c "import tiktoken; tiktoken.get_encoding('cl100k_base'); tiktoken.get_encoding('o200k_base')"
   ```
-  Missing `tiktoken` or uncached encoding files return HTTP `503` without attempting network access; unknown model names or out-of-range token IDs return HTTP `400`.
+  Missing `tiktoken` or uncached encoding files return HTTP `503` without attempting network access; unknown model names or out-of-range token IDs return HTTP `400`. Decoding uses `tiktoken`'s `errors="replace"` behaviour, so token lists split inside a multi-byte UTF-8 sequence produce `U+FFFD` replacement characters.
 - `dimensions`: shortens and L2 re-normalises vectors only when the served engine supports shortened output (`supports_matryoshka: true`). Zero-padding is never performed; requesting more dimensions than the engine's native size returns HTTP `400`.
 - `encoding_format`: `"float"` (default, including when `null`) or `"base64"` (little-endian IEEE 754 float32).
 - `input_type` (gateway extension): optional `"query"` or `"document"` for asymmetric retrieval models; returns HTTP `400` if the engine reports `supports_input_type: false`.
@@ -244,12 +244,12 @@ Synchronous multipart endpoint (`POST /v1/audio/transcriptions`) implementing a 
 - `diarize` (`true`/`false`, default `false`): attach speaker labels to segments and words (requires `response_format=verbose_json`).
 - `candidate_languages`: JSON array or comma-separated list (or repeated fields) of up to 10 candidate language codes.
 - `phrase_list`: JSON array or newline-separated list (or repeated fields) of up to 500 custom terms.
-- `min_speakers`, `max_speakers`: optional positive integer speaker bounds.
-- `display_name`: optional short label (up to 120 characters) stored with a transcription job.
+- `min_speakers`, `max_speakers`: optional positive integer speaker bounds (require `diarize=true`).
+- `display_name`: optional short label (up to 120 characters; rejected if longer) accepted only on `/v1/audio/transcription-jobs`.
 
-Unknown form fields (such as `model`, `prompt`, or `temperature`) and incompatible combinations (`diarize=true` or `timestamp_granularities[]` with `response_format` set to `json` or `text`) return HTTP `400`. In `verbose_json` responses, the emitted fields are `task`, `language`, `duration`, `text`, optional `model`, `segments` (always included in `verbose_json`, each with `id`, `start`, `end`, `text`, and optional `speaker`, `language`, `confidence`), optional `words`, and optional `speakers`.
+Unknown form fields (such as `model`, `prompt`, or `temperature`), repeated single fields (including repeated `file`), file uploads under text field names, and incompatible combinations (`diarize=true` or `timestamp_granularities[]` with `response_format` set to `json` or `text`, or `min_speakers`/`max_speakers` without `diarize=true`) return HTTP `400`. In `verbose_json` responses, the emitted fields are `task`, `language`, `duration`, `text`, optional `model`, `segments` (always included in `verbose_json`, each with `id`, `start`, `end`, `text`, and optional `speaker`, `language`, `confidence`), optional `words`, and optional `speakers`.
 
-Upload byte limits are enforced on `Content-Length` and while streaming the multipart body (before spooling an oversize file to disk). On synchronous calls, the deadline covers both upload parsing and transcription. Both HTTP `413` (exceeding `FS_TRANSCRIPTION_SYNC_MAX_BYTES`) and HTTP `504` (exceeding `FS_TRANSCRIPTION_SYNC_DEADLINE_S`) include a message directing callers to the asynchronous job endpoints:
+Upload byte limits are enforced on `Content-Length` (rejecting oversize headers before parsing) and while streaming the multipart body (stopping after spooling at most the configured limit). On synchronous calls, the deadline covers both upload parsing and transcription. Both HTTP `413` (exceeding `FS_TRANSCRIPTION_SYNC_MAX_BYTES`) and HTTP `504` (exceeding `FS_TRANSCRIPTION_SYNC_DEADLINE_S`) include a message directing callers to the asynchronous job endpoints:
 
 - `POST /v1/audio/transcription-jobs` -> `201 Created` (`Location` header + job summary; defaults `response_format` to `verbose_json`)
 - `GET /v1/audio/transcription-jobs/{id}` -> status (`queued`, `running`, `succeeded`, `failed`, `cancelled`), progress, chunk count, and error
@@ -352,8 +352,8 @@ Example initial message and server response:
 
 Follows Microsoft Presidio's open REST shapes (unknown top-level fields return HTTP `400`):
 
-- `POST /v1/pii/analyze`: takes `text`, `language`, optional `entities` filter (an empty list `[]` means all supported categories, matching Presidio; unknown categories return HTTP `400`), optional `score_threshold` (`0.0` to `1.0`, applied before span merging), and optional `offset_unit` (`"codepoint"` default, or `"utf16"`). Long texts are split into overlapping chunks (`FS_PII_CHUNK_CHARS`, `FS_PII_CHUNK_OVERLAP_CHARS`) and merged per entity type so entities spanning a chunk cut whose length does not exceed `FS_PII_CHUNK_OVERLAP_CHARS` are preserved, while overlapping detections of different types are both kept. Engine scores are returned unmodified.
-- `POST /v1/pii/anonymize`: takes `text`, `analyzer_results` (up to `10000` spans), `anonymizers` (operators `replace`, `redact`, `mask`, `hash` with `sha256`/`sha512` and optional `salt`, and `keep`; without `salt`, `hash` produces an unsalted deterministic pseudonym), and optional `offset_unit`. Overlapping submitted spans are resolved preserving full coverage so no part of a submitted span remains in clear text. Returned `items` are sorted in ascending text order.
+- `POST /v1/pii/analyze`: takes `text`, `language`, optional `entities` filter (an empty list `[]` means all supported categories, matching Presidio; unknown categories return HTTP `400`), optional `score_threshold` (`0.0` to `1.0`, applied before span merging), and optional `offset_unit` (`"codepoint"` default, or `"utf16"`). Long texts are split into overlapping chunks (`FS_PII_CHUNK_CHARS`, `FS_PII_CHUNK_OVERLAP_CHARS`) and deduplicated per entity type so entities spanning a chunk cut whose length does not exceed `FS_PII_CHUNK_OVERLAP_CHARS` are preserved; strictly contained same-type duplicates are dropped, while partially overlapping same-type spans and overlapping detections of different types are preserved. Engine scores are returned unmodified.
+- `POST /v1/pii/anonymize`: takes `text`, `analyzer_results` (up to `10000` spans), `anonymizers` (operators `replace`, `redact`, `mask`, `hash` with `sha256`/`sha512` and optional `salt`, and `keep`; without `salt`, `hash` produces an unsalted deterministic pseudonym), and optional `offset_unit`. Overlapping submitted spans (nested, partial, or chained) are merged into one union span `[min_start, max_end)`. Each overlapping span's configured operator is ranked by hiding strength: full-hiding (`redact`, `replace`, `hash`, or a `mask` covering the full span) beats partial-hiding (`mask` with `chars_to_mask > 0`), which beats non-hiding (`keep`, or `mask` with `chars_to_mask == 0`). Within the highest strength tier present, the highest-scoring span wins (ties broken by longer span, earlier start, then entity type). When a multi-span overlap has a hiding `mask` winner, the entire union is masked so no character of any submitted hiding span remains in clear text. Returned `items` are sorted in ascending text order.
 
 #### Offset units: worked example with umlauts and an emoji
 
@@ -408,9 +408,9 @@ Differences from LibreTranslate's upstream server:
 - Unsupported regional or script variants (such as `en-GB` or `zh-Hant` when the engine lists only `en` or `zh`) return HTTP `400` rather than being reduced silently, and `LanguageInfo.targets` pair restrictions are enforced.
 
 Guards enforced above the engine:
-- Texts without alphabetic characters (numbers, punctuation, whitespace, emoji — and for `format: "html"`, evaluated after stripping HTML tags) are returned unchanged without calling the engine.
+- Texts without alphabetic characters (numbers, punctuation, whitespace, emoji, and for `format: "html"`, evaluated after stripping HTML tags) are returned unchanged without calling the engine.
 - With `source: "auto"`, if detection matches `target` with confidence `>= 0.9` on at least 20 visible characters, the input is returned unchanged without invoking `translate()`.
-- Outputs are checked against empty results, unchanged long prose in another language (ignoring URLs, emails, and short codes, and checking whether an explicit-source input is already in the target language), and runaway expansion (measured against UTF-8 byte length of the visible source text so Chinese and other logographic scripts expand cleanly). When one or more items fail verification, the gateway returns HTTP `502` with `failed_items` **and** `translatedText` holding the successful translations and `null` at failed positions so valid batch items are not discarded.
+- Outputs are checked against empty results, unchanged long prose in another language (ignoring URLs, emails, paths, code lists, addresses, and proper name lists, and checking whether an explicit-source input is already in the target language), and runaway expansion (measured against UTF-8 byte length of the visible source text so Chinese and other logographic scripts expand cleanly; for `format: "html"`, raw markup length is also bounded and unexpected `<script>` or `<style>` elements are rejected). When one or more items fail verification, the gateway returns HTTP `502` with `failed_items` **and** `translatedText` holding the successful translations and `null` at failed positions so valid batch items are not discarded.
 
 Request:
 ```http

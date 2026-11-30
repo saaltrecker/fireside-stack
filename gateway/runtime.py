@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 
 import anyio
 from fastapi import Request
+from starlette.requests import ClientDisconnect
 
 from gateway.config import ALL_JOBS, Settings
 from gateway.engines.base import BaseEngine, EngineHealth
@@ -37,6 +38,7 @@ from gateway.errors import (
     EngineNotReadyError,
     InvalidRequestError,
     PayloadTooLargeError,
+    UpstreamResponseError,
 )
 
 T = TypeVar("T")
@@ -75,6 +77,32 @@ def validate_model_name(raw: Any, *, style: str = "openai") -> str:
     return cleaned
 
 
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {value!r} is not allowed.")
+
+
+def _validate_json_no_surrogates(obj: Any, *, style: str) -> None:
+    """Iteratively reject lone UTF-16 surrogates in parsed JSON keys or string values."""
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            try:
+                cur.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise InvalidRequestError(
+                    "Request body contains invalid Unicode surrogate characters.",
+                    code="invalid_unicode",
+                    style=style,
+                ) from exc
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
 async def read_json_body(
     request: Request,
     *,
@@ -97,24 +125,30 @@ async def read_json_body(
 
     chunks: list[bytes] = []
     total = 0
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        total += len(chunk)
-        if total > max_bytes:
-            raise PayloadTooLargeError(
-                f"Request body exceeds maximum JSON size of {max_bytes} bytes.",
-                style=style,
-            )
-        chunks.append(chunk)
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise PayloadTooLargeError(
+                    f"Request body exceeds maximum JSON size of {max_bytes} bytes.",
+                    style=style,
+                )
+            chunks.append(chunk)
+    except ClientDisconnect as exc:
+        raise ClientDisconnectedError("request", style=style) from exc
 
     raw_bytes = b"".join(chunks)
     if allow_empty and not raw_bytes.strip():
         return None
     try:
-        return json.loads(raw_bytes)
-    except Exception as exc:
+        parsed = json.loads(raw_bytes, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as exc:
         raise InvalidRequestError("Request body must be valid JSON.", style=style) from exc
+    if b"\\u" in raw_bytes:
+        _validate_json_no_surrogates(parsed, style=style)
+    return parsed
 
 
 async def cancel_tasks_bounded(
@@ -123,24 +157,60 @@ async def cancel_tasks_bounded(
     timeout_s: float = 0.5,
     step_s: float = 0.05,
 ) -> None:
-    """Cancel tasks and re-cancel in short steps up to ``timeout_s`` so cleanup never hangs."""
+    """Cancel tasks once, wait a grace period for cleanup, then re-cancel once before returning.
+
+    Issuing a single cancel first and waiting up to ``max(0.0, timeout_s - step_s)``
+    lets engines finish brief awaited cleanup (such as closing files or sockets)
+    without being interrupted every 50 ms, while guaranteeing the wait never exceeds
+    ``timeout_s``.
+    """
     task_list = list(tasks)
     pending: set[asyncio.Task[Any]] = {t for t in task_list if not t.done()}
     if pending:
-        deadline = time.monotonic() + max(0.0, timeout_s)
+        bound = max(0.0, timeout_s)
+        deadline = time.monotonic() + bound
         # Shield only this short bounded wait so an outer cancelled anyio CancelScope
         # (e.g. Starlette's StreamingResponse on disconnect) lets child cleanup finish.
         with anyio.CancelScope(shield=True):
-            while pending:
-                for t in pending:
-                    t.cancel()
+            for t in pending:
+                t.cancel()
+            grace_s = max(0.0, bound - max(0.0, step_s)) if step_s > 0 else bound
+            if grace_s > 0:
+                _, pending = await asyncio.wait(pending, timeout=grace_s)
+            if pending:
                 rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                _, pending = await asyncio.wait(pending, timeout=min(step_s, rem))
+                if rem > 0:
+                    for t in pending:
+                        t.cancel()
+                    _, pending = await asyncio.wait(pending, timeout=rem)
     for t in task_list:
         if t.done() and not t.cancelled():
             _ = t.exception()
+
+
+async def _await_bounded(
+    coro: Awaitable[T],
+    *,
+    timeout_s: float,
+    cancel_timeout_s: float = 0.5,
+) -> T:
+    """Await ``coro`` with a hard timeout and bounded cancellation even on Python 3.11."""
+    if timeout_s <= 0:
+        close_fn = getattr(coro, "close", None)
+        if callable(close_fn):
+            close_fn()
+        raise asyncio.TimeoutError()
+    coro_obj = coro if asyncio.iscoroutine(coro) else _await_any(coro)
+    task: asyncio.Task[T] = asyncio.create_task(coro_obj)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout_s)
+        if task in done:
+            return task.result()
+        await cancel_tasks_bounded([task], timeout_s=cancel_timeout_s)
+        raise asyncio.TimeoutError()
+    except asyncio.CancelledError:
+        await cancel_tasks_bounded([task], timeout_s=min(0.25, cancel_timeout_s))
+        raise
 
 
 @dataclass
@@ -212,6 +282,10 @@ class EngineRegistry:
     def slot(self, job: str) -> JobSlot:
         return self._slots[job]
 
+    @property
+    def rewarm_enabled(self) -> bool:
+        return self._rewarm_enabled
+
     def engine_label(self, job: str) -> str:
         eng = self._slots[job].engine
         return eng.engine_label if eng is not None else "not configured"
@@ -232,15 +306,24 @@ class EngineRegistry:
             )
         return slot.engine
 
-    async def warm_job(self, job: str, *, timeout_s: float) -> dict[str, Any]:
+    async def warm_job(self, job: str, *, timeout_s: float, skip_if_warmed: bool = False) -> dict[str, Any]:
         slot = self._slots[job]
         if slot.engine is None:
             return {"configured": False, "engine": "not configured", "warmed": False, "error": None}
         async with self._warm_locks[job]:
+            if skip_if_warmed and slot.warmed:
+                return {
+                    "configured": True,
+                    "engine": slot.engine.engine_label,
+                    "fake": slot.engine.is_fake,
+                    "warmed": slot.warmed,
+                    "error": slot.warm_error,
+                }
             was_warmed = slot.warmed
+            warm_ok = False
             try:
-                await asyncio.wait_for(slot.engine.warm(timeout_s=timeout_s), timeout=timeout_s)
-                slot.warmed = True
+                await _await_bounded(slot.engine.warm(timeout_s=timeout_s), timeout_s=timeout_s)
+                warm_ok = True
                 slot.warm_error = None
             except asyncio.TimeoutError:
                 if not was_warmed:
@@ -252,11 +335,13 @@ class EngineRegistry:
                 slot.warm_error = f"{type(exc).__name__}: {exc}"
 
             hook = self._post_warm_hooks.get(job)
-            if hook is not None and slot.warmed and slot.warm_error is None:
+            if hook is not None and warm_ok:
                 try:
-                    await asyncio.wait_for(hook(), timeout=timeout_s)
+                    await _await_bounded(hook(), timeout_s=timeout_s)
                 except Exception as exc:
                     _startup_logger.warning("Post-warm hook for '%s' failed: %s", job, type(exc).__name__)
+            if warm_ok:
+                slot.warmed = True
 
         return {
             "configured": True,
@@ -266,10 +351,18 @@ class EngineRegistry:
             "error": slot.warm_error,
         }
 
-    async def warm_jobs(self, jobs: list[str] | None = None, *, timeout_s: float | None = None) -> dict[str, dict[str, Any]]:
+    async def warm_jobs(
+        self,
+        jobs: list[str] | None = None,
+        *,
+        timeout_s: float | None = None,
+        skip_if_warmed: bool = False,
+    ) -> dict[str, dict[str, Any]]:
         target_jobs = list(ALL_JOBS) if jobs is None else jobs
         limit = timeout_s if timeout_s is not None else self._settings.warmup_timeout_s
-        results = await asyncio.gather(*(self.warm_job(job, timeout_s=limit) for job in target_jobs))
+        results = await asyncio.gather(
+            *(self.warm_job(job, timeout_s=limit, skip_if_warmed=skip_if_warmed) for job in target_jobs)
+        )
         return dict(zip(target_jobs, results))
 
     async def warm_all(self, *, timeout_s: float | None = None) -> dict[str, dict[str, Any]]:
@@ -310,9 +403,9 @@ class EngineRegistry:
                 if not pending:
                     self._rewarm_enabled = False
                     return
-                results = await self.warm_jobs(pending, timeout_s=self._settings.warmup_timeout_s)
+                results = await self.warm_jobs(pending, timeout_s=self._settings.warmup_timeout_s, skip_if_warmed=True)
                 for job, info in results.items():
-                    if info["warmed"]:
+                    if info["warmed"] and info["error"] is None:
                         _startup_logger.info("Background warm-up succeeded for '%s' (%s).", job, info["engine"])
                     else:
                         _startup_logger.warning("Background warm-up still failing for '%s': %s", job, info["error"])
@@ -339,7 +432,7 @@ class EngineRegistry:
         probe_timeout = self._settings.health_probe_timeout_s
         checked_at = _utc_now_iso()
         try:
-            probe = await asyncio.wait_for(slot.engine.health(timeout_s=probe_timeout), timeout=probe_timeout)
+            probe = await _await_bounded(slot.engine.health(timeout_s=probe_timeout), timeout_s=probe_timeout)
         except asyncio.TimeoutError:
             probe = EngineHealth(healthy=False, model=None, error=f"Health probe timed out after {probe_timeout:.1f}s.")
         except Exception as exc:
@@ -369,12 +462,16 @@ class EngineRegistry:
     async def close_all(self) -> None:
         await self.stop_rewarm_loop()
         close_timeout = self._settings.health_probe_timeout_s
-        for slot in self._slots.values():
-            if slot.engine is not None:
-                try:
-                    await asyncio.wait_for(slot.engine.close(), timeout=close_timeout)
-                except Exception:
-                    pass
+
+        async def _close_one(engine: BaseEngine) -> None:
+            try:
+                await _await_bounded(engine.close(), timeout_s=close_timeout)
+            except Exception:
+                pass
+
+        closers = [_close_one(slot.engine) for slot in self._slots.values() if slot.engine is not None]
+        if closers:
+            await asyncio.gather(*closers)
 
     def limits_for(self, job: str) -> dict[str, Any]:
         s = self._settings
@@ -478,6 +575,7 @@ async def run_with_deadline(
     request: Request | None = None,
     style: str = "openai",
     deadline_hint: str | None = None,
+    reported_deadline_s: float | None = None,
 ) -> T:
     """Await ``coro`` with a hard deadline and client-disconnect cancellation propagation.
 
@@ -486,13 +584,14 @@ async def run_with_deadline(
     """
     # Watching request.receive() directly avoids Request.is_disconnected()'s
     # pre-cancelled anyio CancelScope, which can swallow native task.cancel().
-    # Cancellation is awaited in short re-cancel steps up to a fixed cap so
-    # neither a stubborn watcher nor a slow engine cleanup can deadlock a request.
+    # Cancellation is awaited with a bounded grace period so neither a stubborn
+    # watcher nor a slow engine cleanup can deadlock a request.
+    msg_deadline = reported_deadline_s if reported_deadline_s is not None else deadline_s
     if not math.isfinite(deadline_s) or deadline_s <= 0:
         close_fn = getattr(coro, "close", None)
         if callable(close_fn):
             close_fn()
-        raise DeadlineExceededError(job, deadline_s if math.isfinite(deadline_s) else 0.0, style=style, hint=deadline_hint)
+        raise DeadlineExceededError(job, msg_deadline if math.isfinite(msg_deadline) else 0.0, style=style, hint=deadline_hint)
 
     coro_obj = coro if asyncio.iscoroutine(coro) else _await_any(coro)
     work_task: asyncio.Task[T] = asyncio.create_task(coro_obj)
@@ -509,12 +608,18 @@ async def run_with_deadline(
             rem = deadline_at - time.monotonic()
             if rem <= 0:
                 await cancel_tasks_bounded(tasks, timeout_s=0.5)
-                raise DeadlineExceededError(job, deadline_s, style=style, hint=deadline_hint)
+                raise DeadlineExceededError(job, msg_deadline, style=style, hint=deadline_hint)
 
             done, pending = await asyncio.wait(tasks, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
             if work_task in done:
                 if watch_task is not None:
                     await cancel_tasks_bounded([watch_task], timeout_s=0.25)
+                if work_task.cancelled():
+                    raise UpstreamResponseError(
+                        f"Engine task for '{job}' was cancelled unexpectedly.",
+                        code="engine_error",
+                        style=style,
+                    )
                 return work_task.result()
 
             if watch_task is not None and watch_task in done:
@@ -531,7 +636,7 @@ async def run_with_deadline(
 
             # Deadline expired before work finished.
             await cancel_tasks_bounded(pending, timeout_s=0.5)
-            raise DeadlineExceededError(job, deadline_s, style=style, hint=deadline_hint)
+            raise DeadlineExceededError(job, msg_deadline, style=style, hint=deadline_hint)
     except asyncio.CancelledError:
         for task in tasks:
             if not task.done():

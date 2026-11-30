@@ -34,24 +34,67 @@ from gateway.routes.embeddings import TokenDecoder
 from gateway.runtime import EngineRegistry
 
 
+def _dup_real_stderr_fd() -> int | None:
+    """Return a duplicated file descriptor for the real stderr stream, or None if unavailable."""
+    for stream in (sys.stderr, sys.__stderr__):
+        if stream is None:
+            continue
+        try:
+            fd = stream.fileno()
+        except (OSError, ValueError, AttributeError):
+            continue
+        if fd >= 0:
+            try:
+                return os.dup(fd)
+            except OSError:
+                continue
+    return None
+
+
+@pytest.fixture(scope="session")
+def _watchdog_stderr_fd(request: pytest.FixtureRequest) -> Iterator[int | None]:
+    """Duplicate the real stderr descriptor outside pytest's default fd capture.
+
+    Under pytest's default fd capture, fd 2 is redirected onto a temporary file
+    that is discarded if ``faulthandler`` exits via ``_exit(1)``. Taking a dup
+    while capture is suspended keeps the watchdog writing directly to the
+    caller's stderr.
+    """
+    capman = request.config.pluginmanager.getplugin("capturemanager")
+    dup_fd: int | None = None
+    if capman is not None and hasattr(capman, "global_and_fixture_disabled"):
+        with capman.global_and_fixture_disabled():
+            dup_fd = _dup_real_stderr_fd()
+    else:
+        dup_fd = _dup_real_stderr_fd()
+
+    try:
+        yield dup_fd
+    finally:
+        if dup_fd is not None:
+            try:
+                os.close(dup_fd)
+            except OSError:
+                pass
+
+
 @pytest.fixture(autouse=True)
-def _per_test_timeout() -> Iterator[None]:
-    """Fail/abort any hanging test after FS_TEST_TIMEOUT_S seconds without external plugins.
+def _per_test_timeout(_watchdog_stderr_fd: int | None) -> Iterator[None]:
+    """Abort any hanging test after FS_TEST_TIMEOUT_S seconds without external plugins.
 
     Uses Python's built-in C-level ``faulthandler.dump_traceback_later(..., exit=True)``
     watchdog thread so even a test blocked inside a C lock wait (such as TestClient's
-    portal future wait) dumps every thread's Python stack trace and exits non-zero
-    instead of stalling pytest indefinitely.
+    portal future wait) dumps every thread's Python stack trace to the uncaptured
+    stderr descriptor and terminates the whole pytest process immediately with exit
+    code 1 (remaining tests, fixture teardown, and summary output do not run).
     """
     raw = os.environ.get("FS_TEST_TIMEOUT_S", "20")
     try:
         timeout_s = max(1.0, float(raw))
     except ValueError:
         timeout_s = 20.0
-    target_file = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
-    use_file = target_file if hasattr(target_file, "fileno") else None
-    if use_file is not None:
-        faulthandler.dump_traceback_later(timeout_s, exit=True, file=use_file)
+    if _watchdog_stderr_fd is not None:
+        faulthandler.dump_traceback_later(timeout_s, exit=True, file=_watchdog_stderr_fd)
     else:
         faulthandler.dump_traceback_later(timeout_s, exit=True)
     try:

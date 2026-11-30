@@ -4,9 +4,10 @@ Serves common open interfaces (OpenAI Chat Completions, Responses subset,
 Embeddings, Audio Transcriptions + Jobs, Realtime Speech WebSocket, Presidio PII,
 LibreTranslate, Image Generations, plus /status, /healthz, and /admin/warm).
 
-Run locally (with uvicorn's access log disabled so client IP addresses and paths
-are not printed to stdout):
-    uvicorn gateway.app:app --host 127.0.0.1 --port 8100 --no-access-log
+Run locally (with uvicorn's HTTP access log disabled and log level set to warning so
+neither HTTP access lines nor INFO-level WebSocket handshake lines print client IP
+addresses, paths, or query strings to the console):
+    uvicorn gateway.app:app --host 127.0.0.1 --port 8100 --no-access-log --log-level warning
 
 HTTP interface code never imports model libraries; all inference runs behind the
 engine interfaces in ``gateway.engines.base``.
@@ -24,6 +25,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from gateway.config import ALL_JOBS, Settings
@@ -122,6 +124,9 @@ class _CallLogMiddleware:
 
         try:
             await self.app(scope, receive, _send_wrapper)
+        except ClientDisconnect:
+            status_code = 499
+            state["_error_code"] = "client_disconnected"
         finally:
             path = scope.get("path", "")
             if not state.get("_call_logged", False) and path != "/healthz":

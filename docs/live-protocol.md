@@ -18,7 +18,7 @@ Binary frames must carry **headerless raw PCM**:
 - Encoding: `pcm_s16le` (16-bit signed little-endian integer; `32 bytes = 1 ms`)
 - Frame byte length: even integer, at most `FS_REALTIME_MAX_FRAME_BYTES` (default `65536` bytes)
 
-The first accepted binary frame is checked against common container magic headers (`WAV`/`RIFF`, `OGG`, `WebM`/`Matroska`, ID3-tagged `MP3`, `FLAC`, and `MP4`/`M4A` `ftyp`). Detection is **non-recoverable**: the server sends `session.error` (`code: "invalid_audio_format"`, `recoverable: false`) followed by `session.closed` (`reason: "invalid_audio_format"`) and closes the socket with code `1003` so the remainder of a container stream is never fed as PCM. Oversized or odd-length binary frames are rejected individually with a recoverable `session.error` (`frame_too_large` or `invalid_audio_format`).
+The first non-empty binary frame is checked against common container magic headers (`WAV`/`RIFF`, `OGG`, `WebM`/`Matroska`, ID3-tagged `MP3`, `FLAC`, and `MP4`/`M4A` `ftyp`) before frame size and parity checks. Detection is **non-recoverable**: the server sends `session.error` (`code: "invalid_audio_format"`, `recoverable: false`) followed by `session.closed` (`reason: "invalid_audio_format"`) and closes the socket with code `1003` so the remainder of a container stream is never fed as PCM. Oversized or odd-length binary frames are rejected individually with a recoverable `session.error` (`frame_too_large` or `invalid_audio_format`) and are not counted in `audio_bytes` or `audio_ms`.
 
 ## Session lifecycle
 
@@ -27,10 +27,10 @@ The first accepted binary frame is checked against common container magic header
 3. Client must send an initial JSON `session.update` configuring the session within `FS_REALTIME_INIT_TIMEOUT_S` (default `15.0`s). Unknown config fields or a non-object `session` field return a recoverable `invalid_session_config` error. Sending `session.stop` before `session.update` closes the session cleanly with `session.closed` (`reason: "client_stop"`) and code `1000`. If the timer expires, the server sends `init_timeout`, `session.closed` (`reason: "init_timeout"`), and closes with code `1008`.
 4. Server opens the engine session (bounded by `FS_HEALTH_PROBE_TIMEOUT_S` and interruptible by disconnect) and sends `session.ready`.
 5. Client streams binary PCM frames. Server emits `transcript.partial`, `transcript.final`, optional `transcript.revised`, and optional `speaker.updated`.
-6. Client may send `session.update` again during the session to update `candidate_languages` and/or `phrase_list`. The gateway waits up to `FS_REALTIME_STOP_FLUSH_TIMEOUT_S` for already-queued frames to drain under the previous configuration before calling `session.update_config(...)` and confirming with `session.ready` (`"updated": true`). If the drain times out, the configuration is **not** changed and a recoverable `update_drain_timeout` error is sent. Audio format fields (`sample_rate`, `channels`, `encoding`) and mode flags (`diarization`, `second_pass`) cannot be changed mid-session.
+6. Client may send `session.update` again during the session to update `candidate_languages` and/or `phrase_list`. The gateway waits up to `FS_REALTIME_STOP_FLUSH_TIMEOUT_S` for already-queued frames to be pushed to the engine under the previous configuration before calling `session.update_config(...)` and confirming with `session.ready` (`"updated": true`); engine-side buffered events may still arrive asynchronously. If the drain times out, the configuration is **not** changed and a recoverable `update_drain_timeout` error is sent. Audio format fields (`sample_rate`, `channels`, `encoding`) and mode flags (`diarization`, `second_pass`) cannot be changed mid-session.
 7. Client sends `{"type": "session.stop"}`. The server waits within `FS_REALTIME_STOP_FLUSH_TIMEOUT_S` for queue space (without evicting queued frames) and flushes any pending utterance, then sends `session.closed` (`reason: "client_stop"`) and closes the socket with code `1000`. If flushing exceeds the timeout, the server sends `stop_flush_timeout` (`recoverable: false`), `session.closed` (`reason: "stop_flush_timeout"`), and closes with code `1013`.
-8. If an engine call raises an error or times out, the server sends `session.error` (`engine_error` or `engine_timeout`, `recoverable: false`), `session.closed`, and closes with code `1011`.
-9. If the client disconnects unexpectedly, the server releases the parallel-session slot immediately (before awaiting cleanup), cancels active session tasks with a bounded timeout, calls `session.close()` with a bounded timeout, and records `outcome: "cancelled"` in the call log.
+8. If an engine call raises an error, emits a non-recoverable `session.error`, or times out, the server closes the session with `session.closed` and code `1011` (after sending `session.error` for unhandled exceptions or timeouts).
+9. If the client disconnects unexpectedly or the server cancels the session on shutdown, the server releases the parallel-session slot immediately (before awaiting cleanup), cancels active session tasks with a bounded timeout, calls `session.close()` with a bounded timeout, and records `outcome: "cancelled"` (`status_code: 499`, `ws_close_code: null`) in the call log.
 
 ## Back-pressure
 
@@ -233,23 +233,23 @@ Recoverable errors (`recoverable: true`) leave the session open; non-recoverable
 
 | `error.code` | `recoverable` | Extra fields | Cause |
 |---|---|---|---|
-| `engine_not_configured` | `false` | — | No realtime transcription engine configured. |
+| `engine_not_configured` | `false` | none | No realtime transcription engine configured. |
 | `engine_not_ready` | `false` | `retry_after_s` | Realtime engine is not warmed up yet. |
 | `max_sessions_exceeded` | `false` | `retry_after_s` | Active sessions reached `FS_REALTIME_MAX_SESSIONS`. |
-| `init_timeout` | `false` | — | Initial `session.update` was not sent within `FS_REALTIME_INIT_TIMEOUT_S`. |
-| `session_not_initialized` | `true` | — | Audio or unexpected control message sent before initial `session.update`. |
-| `invalid_json` | `true` | — | Text control message could not be parsed as JSON. |
-| `invalid_message` | `true` | — | Text control message was valid JSON but not a JSON object. |
-| `invalid_session_config` | `true` | — | Unsupported field, invalid audio parameter, or locked field changed mid-session. |
-| `unsupported_message` | `true` | — | Control message `type` is not `session.update` or `session.stop`. |
-| `frame_too_large` | `true` | — | Binary frame exceeded `FS_REALTIME_MAX_FRAME_BYTES`. |
-| `invalid_audio_format` | `true` (odd length) / `false` (container header) | — | Odd byte length for 16-bit PCM, or container magic header detected on first audio frame. |
+| `init_timeout` | `false` | none | Initial `session.update` was not sent within `FS_REALTIME_INIT_TIMEOUT_S`. |
+| `session_not_initialized` | `true` | none | Audio or unexpected control message sent before initial `session.update`. |
+| `invalid_json` | `true` | none | Text control message could not be parsed as JSON. |
+| `invalid_message` | `true` | none | Text control message was valid JSON but not a JSON object. |
+| `invalid_session_config` | `true` | none | Unsupported field, invalid audio parameter, or locked field changed mid-session. |
+| `unsupported_message` | `true` | none | Control message `type` is not `session.update` or `session.stop`. |
+| `frame_too_large` | `true` | none | Binary frame exceeded `FS_REALTIME_MAX_FRAME_BYTES`. |
+| `invalid_audio_format` | `true` (odd length) / `false` (container header) | none | Odd byte length for 16-bit PCM, or container magic header detected on first non-empty audio frame. |
 | `backpressure_dropped` | `true` | `dropped_frames`, `dropped_bytes`, `dropped_ms` | Queue full under `drop_oldest`; oldest frame evicted and timeline advanced. |
 | `backpressure_overflow` | `false` | `dropped_frames`, `dropped_bytes`, `dropped_ms` | Queue full under `close`; session terminated. |
-| `update_drain_timeout` | `true` | — | Queued audio did not drain before mid-session `session.update`; previous config kept. |
-| `stop_flush_timeout` | `false` | — | `session.stop` flush did not finish within `FS_REALTIME_STOP_FLUSH_TIMEOUT_S`. |
-| `engine_timeout` | `false` | — | Bounded wait on `open_session`, `health`, or `update_config` expired. |
-| `engine_error` | `false` | — | Engine raised an unhandled error during session setup or streaming. |
+| `update_drain_timeout` | `true` | none | Queued audio did not drain before mid-session `session.update`; previous config kept. |
+| `stop_flush_timeout` | `false` | none | `session.stop` flush did not finish within `FS_REALTIME_STOP_FLUSH_TIMEOUT_S`. |
+| `engine_timeout` | `false` | none | Bounded wait on `open_session`, `health`, `push_audio`, `skip_audio`, or `update_config` expired. |
+| `engine_error` | `false` | none | Engine raised an unhandled error or emitted a non-recoverable `session.error`. |
 
 ### `session.closed`
 
@@ -274,13 +274,14 @@ Final event before the server closes the WebSocket.
 | `reason` | Close code | Trigger |
 |---|---|---|
 | `client_stop` | `1000` | Clean `session.stop` (before or after `session.update`). |
-| `invalid_audio_format` | `1003` | Container header detected on first binary audio frame. |
+| `invalid_audio_format` | `1003` | Container header detected on first non-empty binary audio frame. |
 | `init_timeout` | `1008` | Initial `session.update` not received in time. |
 | `engine_not_configured` | `1011` | Realtime engine not configured. |
-| `engine_error` | `1011` | Engine raised an exception. |
+| `engine_error` | `1011` | Engine raised an exception or emitted a non-recoverable `session.error`. |
 | `engine_timeout` | `1011` | Bounded engine operation timed out. |
 | `engine_not_ready` | `1013` | Engine not warmed up. |
 | `capacity_exceeded` | `1013` | `FS_REALTIME_MAX_SESSIONS` limit reached. |
 | `backpressure_overflow` | `1013` | Audio queue overflow under policy `close`. |
 | `stop_flush_timeout` | `1013` | Flush on `session.stop` exceeded `FS_REALTIME_STOP_FLUSH_TIMEOUT_S`. |
-| `client_disconnect` | — | Client closed or dropped the socket (logged only; no `session.closed` can be sent). |
+| `server_shutdown` | `1012` (server) / `none` (cancelled) | Server shutdown closed or cancelled the session (handler cancellation logged with `outcome: "cancelled"`, `status_code: 499`, `ws_close_code: null`). |
+| `client_disconnect` | `none` | Client closed or dropped the socket (logged with `outcome: "cancelled"`, `status_code: 499`, `ws_close_code: null`; no `session.closed` can be sent). |

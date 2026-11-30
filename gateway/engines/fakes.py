@@ -404,7 +404,7 @@ class _FakeRealtimeSession(RealtimeSession):
             return
         utt_id = f"utt_{self._utt_seq}"
         start_ms = self._utt_start_bytes // 32
-        duration_ms = max(1, self._utt_bytes // 32)
+        duration_ms = max(1, (self._total_bytes - self._utt_start_bytes) // 32)
         lang = self._active_language()
         term = self._config.phrase_list[0] if self._config.phrase_list else None
         live_words = ["Live", f"utterance-{self._utt_seq}"]
@@ -498,7 +498,7 @@ class _FakeRealtimeSession(RealtimeSession):
 
         utt_id = f"utt_{self._utt_seq}"
         start_ms = self._utt_start_bytes // 32
-        duration_ms = max(1, self._utt_bytes // 32)
+        duration_ms = max(1, (self._total_bytes - self._utt_start_bytes) // 32)
         lang = self._active_language()
         # With diarization on: first partial has speaker "unknown", subsequent partials have a provisional label.
         # With diarization off: speaker is None and speaker_provisional is False (matching transcript.final).

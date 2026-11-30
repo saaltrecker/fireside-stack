@@ -149,8 +149,10 @@ def test_tiktoken_decoder_offline_errors_and_download_guard(tmp_path: Path, monk
     import tiktoken.registry as tt_registry
 
     monkeypatch.setattr(tt_registry, "ENCODINGS", {})
+    network_calls: list[tuple[Any, ...]] = []
 
-    def _forbid_network(*_args: Any, **_kwargs: Any) -> Any:
+    def _forbid_network(*args: Any, **kwargs: Any) -> Any:
+        network_calls.append((args, kwargs))
         raise AssertionError("Network download attempted during offline tiktoken load")
 
     monkeypatch.setattr(requests, "get", _forbid_network)
@@ -160,6 +162,23 @@ def test_tiktoken_decoder_offline_errors_and_download_guard(tmp_path: Path, monk
     except UpstreamUnavailableError as exc:
         assert exc.status_code == 503
         assert exc.code == "tokenizer_unavailable"
+        assert "network downloads are disabled" in exc.message
+    assert network_calls == [], f"Download guard failed to stop requests.get: {network_calls}"
+
+    # 2b. warm_offline attempts all known tiktoken encodings (including p50k_base/r50k_base/gpt2/o200k_harmony)
+    #     so any cached encoding supported by encoding_name_for_model is preloaded.
+    attempted: list[str] = []
+    orig_load = decoder._load_encoding_offline
+
+    def _spy_load(name: str) -> Any:
+        attempted.append(name)
+        return orig_load(name)
+
+    monkeypatch.setattr(decoder, "_load_encoding_offline", _spy_load)
+    decoder.warm_offline()
+    assert {"cl100k_base", "o200k_base", "p50k_base", "r50k_base", "gpt2"}.issubset(set(attempted))
+    assert network_calls == []
+    monkeypatch.setattr(decoder, "_load_encoding_offline", orig_load)
 
     # 3. With allow_load=False (request-time route behaviour) when not preloaded at warm-up -> 503 immediately.
     try:

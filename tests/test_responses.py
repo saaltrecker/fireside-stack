@@ -1,10 +1,12 @@
 """Tests for POST /v1/responses (documented subset translated to chat completions)."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi.testclient import TestClient
 
 from gateway.engines.chat_upstream import OpenAICompatibleChatEngine
@@ -224,6 +226,27 @@ def test_responses_streaming_tool_calls_incomplete_and_in_band_error(tmp_path: P
             {"error": {"message": "upstream crashed"}},
         ]
     )
+    # 5. Streamed function call cut off by max_output_tokens -> item status must be 'incomplete'.
+    upstream.push_stream(
+        [
+            {
+                "id": "tc_len",
+                "object": "chat.completion.chunk",
+                "model": "local-test-llm",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "call_cut", "type": "function", "function": {"name": "lookup_topic", "arguments": '{"topic": "bi'}}
+                            ]
+                        },
+                        "finish_reason": "length",
+                    }
+                ],
+            }
+        ]
+    )
     app = _responses_app(tmp_path, upstream)
 
     with TestClient(app) as client:
@@ -238,11 +261,22 @@ def test_responses_streaming_tool_calls_incomplete_and_in_band_error(tmp_path: P
         assert r_tc.status_code == 200
         tc_events = _parse_sse(r_tc.text)
         tc_names = [n for n, _ in tc_events]
-        assert "response.function_call_arguments.delta" in tc_names
-        assert "response.function_call_arguments.done" in tc_names
-        assert tc_names[-1] == "response.completed"
+        assert tc_names == [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+            "response.completed",
+        ]
+        assert [p["sequence_number"] for _, p in tc_events] == list(range(len(tc_events)))
+        args_done = next(p for n, p in tc_events if n == "response.function_call_arguments.done")
+        assert args_done["name"] == "lookup_topic"
         fc_out = tc_events[-1][1]["response"]["output"][0]
         assert fc_out["type"] == "function_call"
+        assert fc_out["status"] == "completed"
         assert fc_out["call_id"] == "call_s1"
         assert fc_out["name"] == "lookup_topic"
         assert json.loads(fc_out["arguments"]) == {"topic": "bikes"}
@@ -264,6 +298,24 @@ def test_responses_streaming_tool_calls_incomplete_and_in_band_error(tmp_path: P
         err_events = _parse_sse(r_err_stream.text)
         assert err_events[-1][0] == "response.failed"
         assert err_events[-1][1]["response"]["error"]["code"] == "upstream_stream_error"
+
+        r_tc_inc = client.post(
+            "/v1/responses",
+            json={
+                "input": "Search bikes",
+                "tools": [{"type": "function", "name": "lookup_topic"}],
+                "max_output_tokens": 8,
+                "stream": True,
+            },
+        )
+        assert r_tc_inc.status_code == 200
+        tc_inc_events = _parse_sse(r_tc_inc.text)
+        assert tc_inc_events[-1][0] == "response.incomplete"
+        tc_inc_done_args = next(p for n, p in tc_inc_events if n == "response.function_call_arguments.done")
+        assert tc_inc_done_args["name"] == "lookup_topic"
+        tc_inc_item_done = next(p for n, p in tc_inc_events if n == "response.output_item.done")
+        assert tc_inc_item_done["item"]["status"] == "incomplete"
+        assert tc_inc_events[-1][1]["response"]["output"][0]["status"] == "incomplete"
 
 
 def test_responses_rejects_unsupported_fields_with_400(tmp_path: Path) -> None:
@@ -295,3 +347,85 @@ def test_responses_503_before_warmup(tmp_path: Path) -> None:
         r = client.post("/v1/responses", json={"input": "hi"})
         assert r.status_code == 503
         assert r.headers["retry-after"] == "4"
+
+
+def test_responses_streaming_client_disconnect_noticed_under_asgi_spec_2_4(tmp_path: Path) -> None:
+    """Under ASGI spec_version 2.4 (uvicorn 0.31.1), client disconnect on /v1/responses cancels upstream and logs 499."""
+    cancelled_in_iter = 0
+
+    class _CancellableStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal cancelled_in_iter
+            first = {
+                "id": "r-24",
+                "object": "chat.completion.chunk",
+                "model": "local-test-llm",
+                "choices": [{"index": 0, "delta": {"content": "Part1"}, "finish_reason": None}],
+            }
+            yield f"data: {json.dumps(first)}\n\n".encode("utf-8")
+            try:
+                await asyncio.sleep(0.45)
+                yield b"data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                cancelled_in_iter += 1
+                raise
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/models"):
+                return httpx.Response(200, json={"object": "list", "data": [{"id": "local-test-llm"}]})
+            if request.headers.get("x-gateway-warmup") == "1":
+                return httpx.Response(
+                    200,
+                    json={"id": "w", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+                )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_CancellableStream())
+
+    engine = OpenAICompatibleChatEngine(base_url="http://upstream.local/v1", transport=_Transport())
+    app = build_app(tmp_path, engines={"chat": engine}, chat_deadline_s=5.0)
+
+    async def _run() -> None:
+        await app.state.registry.warm_all(timeout_s=2.0)
+        body_bytes = json.dumps({"input": "hi", "stream": True}).encode("utf-8")
+        body_sent = False
+        first_chunk_sent = asyncio.Event()
+        disconnected = False
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal body_sent, disconnected
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            await first_chunk_sent.wait()
+            disconnected = True
+            return {"type": "http.disconnect"}
+
+        async def _send(message: dict[str, Any]) -> None:
+            if disconnected:
+                return
+            if message["type"] == "http.response.body" and message.get("body"):
+                first_chunk_sent.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/responses",
+            "raw_path": b"/v1/responses",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+            "state": {},
+        }
+        try:
+            await app(scope, _receive, _send)
+        finally:
+            await engine.close()
+
+    asyncio.run(_run())
+    assert cancelled_in_iter == 1
+    last_log = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert last_log["outcome"] == "cancelled"
+    assert last_log["status_code"] == 499
+    assert last_log["error_code"] == "client_disconnected"

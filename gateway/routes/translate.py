@@ -30,11 +30,13 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
 
 from gateway.auth import require_auth
 from gateway.config import Settings
 from gateway.engines.base import DetectedLanguage, TranslationEngine, TranslationRequest
 from gateway.errors import (
+    ClientDisconnectedError,
     DeadlineExceededError,
     GatewayError,
     InvalidRequestError,
@@ -58,9 +60,9 @@ VALID_FORMATS: frozenset[str] = frozenset({"text", "html"})
 SUPPORTED_TRANSLATE_FIELDS: frozenset[str] = frozenset({"q", "source", "target", "format"})
 SUPPORTED_DETECT_FIELDS: frozenset[str] = frozenset({"q"})
 
-_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"\S+@\S+\.\S+")
-_ALPHA_WORD_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
+_HTML_TAG_FALLBACK_RE = re.compile(r"<[^>]*>")
+_ACTIVE_HTML_TAG_RE = re.compile(r"<\s*(?:script|style)\b", re.IGNORECASE)
+_TOKEN_EDGE_PUNCT = ".,;:!?()[]{}<>'\"\u00ab\u00bb\u201e\u201c\u201d\u2018\u2019\u2014\u2013-"
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -70,10 +72,12 @@ class _HTMLTextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._parts: list[str] = []
         self._skip_depth = 0
+        self.has_script_or_style = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() in ("script", "style"):
             self._skip_depth += 1
+            self.has_script_or_style = True
 
     def handle_endtag(self, tag: str) -> None:
         if tag.lower() in ("script", "style") and self._skip_depth > 0:
@@ -87,17 +91,33 @@ class _HTMLTextExtractor(HTMLParser):
         return " ".join(part.strip() for part in self._parts if part.strip())
 
 
+def _extract_html_info(text: str) -> tuple[str, bool]:
+    """Return ``(visible_text, has_script_or_style)`` extracted from HTML markup."""
+    extractor = _HTMLTextExtractor()
+    try:
+        extractor.feed(text)
+        extractor.close()
+    except AssertionError:
+        stripped = _HTML_TAG_FALLBACK_RE.sub(" ", text)
+        return " ".join(stripped.split()), bool(_ACTIVE_HTML_TAG_RE.search(text))
+    return extractor.get_text(), extractor.has_script_or_style
+
+
 def strip_html_text(text: str) -> str:
     """Return visible text extracted from HTML markup."""
-    extractor = _HTMLTextExtractor()
-    extractor.feed(text)
-    extractor.close()
-    return extractor.get_text()
+    visible, _ = _extract_html_info(text)
+    return visible
 
 
 def has_letters(text: str) -> bool:
     """Return True iff ``text`` contains at least one Unicode alphabetic character."""
     return any(ch.isalpha() for ch in text)
+
+
+def _base_lang(code: str) -> str:
+    """Return the lowercase primary language subtag for same-language heuristics."""
+    cleaned = code.strip().lower().replace("_", "-")
+    return cleaned.split("-", 1)[0]
 
 
 def _is_cjk_char(ch: str) -> bool:
@@ -111,16 +131,70 @@ def _is_cjk_char(ch: str) -> bool:
     )
 
 
+def _is_url_or_email_or_path_token(raw_token: str) -> bool:
+    """Classify URLs, email addresses, and slash-delimited paths in O(len(token)) time."""
+    tok = raw_token.strip(".,;:!?()[]{}<>'\"«»„“”‘’")
+    if not tok:
+        return True
+    low = tok.lower()
+    if low.startswith(("http://", "https://", "www.")):
+        return True
+    if "/" in tok or "\\" in tok:
+        return True
+    at_idx = tok.find("@")
+    if at_idx > 0 and "." in tok[at_idx + 1 :]:
+        return True
+    return False
+
+
 def _has_enough_translatable_prose(text: str, min_chars: int) -> bool:
-    """Return True only when ``text`` contains enough prose beyond URLs, emails, and codes."""
-    cleaned = _EMAIL_RE.sub(" ", _URL_RE.sub(" ", text)).strip()
+    """Return True only when ``text`` contains enough prose beyond URLs, emails, paths, codes, and name lists.
+
+    Runs in linear O(n) time without backtracking regular expressions.
+    """
+    kept_tokens = [tok for tok in text.split() if not _is_url_or_email_or_path_token(tok)]
+    cleaned = " ".join(kept_tokens)
     if len(cleaned) < min_chars:
         return False
     cjk_count = sum(1 for ch in cleaned if _is_cjk_char(ch))
     if cjk_count >= 8:
         return True
-    words = _ALPHA_WORD_RE.findall(cleaned)
-    return len(words) >= 4
+
+    total_words = 0
+    uncased_words = 0
+    lower_words = 0
+    lower_content_words = 0
+
+    for raw_tok in kept_tokens:
+        tok = raw_tok.strip(_TOKEN_EDGE_PUNCT)
+        if len(tok) < 2:
+            continue
+        if not all(ch.isalpha() or ch in ("'", "’", "-") for ch in tok):
+            continue
+        alpha_chars = [ch for ch in tok if ch.isalpha()]
+        if len(alpha_chars) < 2:
+            continue
+        # Ignore all-uppercase codes and acronyms (for example "AB-CD-EF", "ISBN").
+        if all(ch.isupper() for ch in alpha_chars):
+            continue
+        # Ignore hyphenated lowercase code lists whose every segment has at most 2 characters.
+        if "-" in tok:
+            parts = [p for p in tok.split("-") if p]
+            if parts and all(len(p) <= 2 for p in parts):
+                continue
+
+        total_words += 1
+        has_cased = any(ch.islower() or ch.isupper() for ch in alpha_chars)
+        if not has_cased:
+            uncased_words += 1
+        elif alpha_chars[0].islower():
+            lower_words += 1
+            if len(alpha_chars) >= 3:
+                lower_content_words += 1
+
+    if uncased_words >= 4:
+        return True
+    return total_words >= 4 and lower_words >= 2 and lower_content_words >= 1
 
 
 def _validate_utf8(text: str, label: str) -> None:
@@ -162,16 +236,19 @@ async def _parse_json_or_form_body(
                 pass
         raw_chunks: list[bytes] = []
         total = 0
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > max_bytes:
-                raise PayloadTooLargeError(
-                    f"Request body exceeds maximum size of {max_bytes} bytes.",
-                    style="flat",
-                )
-            raw_chunks.append(chunk)
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise PayloadTooLargeError(
+                        f"Request body exceeds maximum size of {max_bytes} bytes.",
+                        style="flat",
+                    )
+                raw_chunks.append(chunk)
+        except ClientDisconnect as exc:
+            raise ClientDisconnectedError("translation", style="flat") from exc
         from urllib.parse import parse_qsl
 
         try:
@@ -219,19 +296,26 @@ def verify_translation_output(
     if not out_raw:
         return ("empty_translation", "Translation engine returned an empty result.")
 
-    src_visible = strip_html_text(src_raw) if fmt == "html" else src_raw
-    out_visible = strip_html_text(out_raw) if fmt == "html" else out_raw
+    if fmt == "html":
+        src_visible, src_has_active = _extract_html_info(src_raw)
+        out_visible, out_has_active = _extract_html_info(out_raw)
+        if out_has_active and not src_has_active:
+            return ("unsafe_html_output", "Translation engine returned unexpected script or style markup.")
+    else:
+        src_visible = src_raw
+        out_visible = out_raw
 
     if fmt == "html" and has_letters(src_visible) and not out_visible:
         return ("empty_translation", "Translation engine returned markup with no visible text.")
 
+    # Check cheap conditions before scanning source prose.
     if (
-        _has_enough_translatable_prose(src_visible, settings.translate_unchanged_min_chars)
-        and out_visible.casefold() == src_visible.casefold()
-        and source_lang is not None
+        source_lang is not None
         and source_lang != "und"
-        and source_lang.lower() != target_lang.lower()
+        and _base_lang(source_lang) != _base_lang(target_lang)
         and source_confidence >= 0.7
+        and out_visible.casefold() == src_visible.casefold()
+        and _has_enough_translatable_prose(src_visible, settings.translate_unchanged_min_chars)
     ):
         return (
             "unchanged_translation",
@@ -250,6 +334,18 @@ def verify_translation_output(
             "excessive_length",
             f"Translation output ({len(out_visible)} chars) exceeds maximum allowed length ({max_len} chars) for source.",
         )
+
+    if fmt == "html":
+        effective_raw_src_len = max(len(src_raw), len(src_raw.encode("utf-8")))
+        max_raw_len = max(
+            int(settings.translate_max_expansion_ratio * effective_raw_src_len),
+            settings.translate_max_expansion_floor_chars,
+        )
+        if len(out_raw) > max_raw_len:
+            return (
+                "excessive_length",
+                f"Translation HTML output ({len(out_raw)} chars) exceeds maximum allowed length ({max_raw_len} chars) for source.",
+            )
 
     return None
 
@@ -342,7 +438,11 @@ async def detect_language(request: Request) -> JSONResponse:
             style="flat",
         )
     except GatewayError as exc:
-        outcome = "timeout" if exc.status_code == 504 else ("cancelled" if exc.status_code == 499 else "error")
+        outcome = (
+            "timeout"
+            if exc.status_code == 504
+            else ("cancelled" if exc.status_code == 499 else ("rejected" if 400 <= exc.status_code < 500 else "error"))
+        )
         call_logger.record(
             job="translation",
             engine=engine.engine_label,
@@ -548,18 +648,37 @@ async def translate_text(request: Request) -> JSONResponse:
         # Same-language passthrough for explicit source == target, or confident auto-detect on >= 20 visible chars.
         if not is_auto and src_lang is not None and src_lang.lower() == target_lang.lower():
             return text, det_dict, None
+        same_base_auto = is_auto and src_lang is not None and _base_lang(src_lang) == _base_lang(target_lang)
+        if same_base_auto and src_conf >= 0.9 and len(visible_src.strip()) >= 20:
+            return text, det_dict, None
+
+        # Enforce advertised LanguageInfo.targets for confident auto-detected languages as well.
         if (
             is_auto
             and src_lang is not None
-            and src_lang.lower() == target_lang.lower()
-            and src_conf >= 0.9
-            and len(visible_src.strip()) >= 20
+            and src_lang.lower() in supported_map
+            and src_conf >= 0.8
+            and not same_base_auto
         ):
-            return text, det_dict, None
+            allowed_targets = targets_by_source.get(src_lang)
+            if allowed_targets and target_lang.lower() not in allowed_targets:
+                raise InvalidRequestError(
+                    f"Translation pair '{src_lang}' -> '{target_lang}' is not supported by this engine.",
+                    code="unsupported_language_pair",
+                    style="flat",
+                )
 
         resolved_for_engine = (
             src_lang
-            if (not is_auto or (src_lang is not None and src_lang.lower() in supported_map and src_conf >= 0.8))
+            if (
+                not is_auto
+                or (
+                    src_lang is not None
+                    and src_lang.lower() in supported_map
+                    and src_conf >= 0.8
+                    and not same_base_auto
+                )
+            )
             else None
         )
         req = TranslationRequest(
@@ -591,10 +710,16 @@ async def translate_text(request: Request) -> JSONResponse:
         # If an explicit-source request produced an unchanged output, check whether the
         # input was already written in the target language before flagging it as copied.
         if failure is not None and failure[0] == "unchanged_translation" and not is_auto:
-            check_det = await _detect_one(visible_src)
-            det_code = _resolve_lang_code(check_det.language, supported_map) or check_det.language
-            if det_code.lower() == target_lang.lower() and check_det.confidence >= 0.7:
-                failure = None
+            try:
+                check_det = await _detect_one(visible_src)
+            except (DeadlineExceededError, asyncio.CancelledError):
+                raise
+            except Exception:
+                check_det = None
+            if check_det is not None:
+                det_code = _resolve_lang_code(check_det.language, supported_map) or check_det.language
+                if _base_lang(det_code) == _base_lang(target_lang) and check_det.confidence >= 0.7:
+                    failure = None
 
         if failure is not None:
             fail_code, fail_msg = failure
@@ -619,7 +744,11 @@ async def translate_text(request: Request) -> JSONResponse:
             style="flat",
         )
     except GatewayError as exc:
-        outcome = "timeout" if exc.status_code == 504 else ("cancelled" if exc.status_code == 499 else "error")
+        outcome = (
+            "timeout"
+            if exc.status_code == 504
+            else ("cancelled" if exc.status_code == 499 else ("rejected" if 400 <= exc.status_code < 500 else "error"))
+        )
         call_logger.record(
             job="translation",
             engine=engine.engine_label,

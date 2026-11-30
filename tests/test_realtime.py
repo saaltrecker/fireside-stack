@@ -6,10 +6,17 @@ import json
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 
-from gateway.engines.base import EngineHealth, RealtimeSession, RealtimeSessionConfig, RealtimeTranscriptionEngine
+from gateway.engines.base import (
+    EngineHealth,
+    RealtimeEvent,
+    RealtimeSession,
+    RealtimeSessionConfig,
+    RealtimeTranscriptionEngine,
+)
 from gateway.engines.fakes import FakeRealtimeTranscriptionEngine, _FakeRealtimeSession
 from tests.conftest import build_app, ws_expect_close, ws_receive_json
 
@@ -478,7 +485,7 @@ def test_realtime_engine_error_init_timeout_and_slot_release(tmp_path: Path) -> 
 
 def test_realtime_not_ready_before_warmup(tmp_path: Path) -> None:
     app = build_app(
-        tmp_path,
+        tmp_path / "manual",
         engines={"realtime_transcription": FakeRealtimeTranscriptionEngine()},
         warm_on_startup=False,
         retry_after_s=11,
@@ -490,6 +497,414 @@ def test_realtime_not_ready_before_warmup(tmp_path: Path) -> None:
             assert err["type"] == "session.error"
             assert err["error"]["code"] == "engine_not_ready"
             assert err["error"]["retry_after_s"] == 11
+            assert "retry shortly" not in err["error"]["message"].lower()
+            assert "POST /admin/warm" in err["error"]["message"]
             assert cls["type"] == "session.closed"
             assert cls["reason"] == "engine_not_ready"
             assert ws_expect_close(ws) == 1013
+
+    # With warm_on_startup=True and a failing initial warm-up, refusal advertises automatic retry and hides paths.
+    class _FailWarmRealtimeEngine(FakeRealtimeTranscriptionEngine):
+        async def warm(self, timeout_s: float) -> None:
+            raise RuntimeError("missing /secret/realtime.onnx")
+
+    app_auto = build_app(
+        tmp_path / "auto",
+        engines={"realtime_transcription": _FailWarmRealtimeEngine()},
+        warm_on_startup=True,
+        retry_after_s=5,
+    )
+    with TestClient(app_auto) as client:
+        with client.websocket_connect("/v1/realtime/transcription") as ws:
+            err = ws_receive_json(ws)
+            cls = ws_receive_json(ws)
+            assert err["error"]["code"] == "engine_not_ready"
+            assert "automatic warm-up retry is active" in err["error"]["message"].lower()
+            assert "/secret/realtime.onnx" not in err["error"]["message"]
+            assert cls["type"] == "session.closed"
+            assert ws_expect_close(ws) == 1013
+
+
+def test_realtime_await_or_disconnect_preserves_pipelined_messages_and_disconnect(tmp_path: Path) -> None:
+    """Messages or disconnects arriving in the same wait as an engine call must not be discarded."""
+    frame = b"\x00\x01" * 320  # 640 bytes = 20 ms
+
+    # 1. Pipelined session.update + binary frame + session.stop without waiting for session.ready.
+    app1 = build_app(tmp_path / "pipe", engines={"realtime_transcription": FakeRealtimeTranscriptionEngine(utterance_bytes=640)})
+
+    async def _run_pipelined() -> list[dict[str, Any]]:
+        await app1.state.registry.warm_all(timeout_s=2.0)
+        incoming = [
+            {"type": "websocket.connect"},
+            {"type": "websocket.receive", "text": json.dumps({"type": "session.update", "session": {"sample_rate": 16000}})},
+            {"type": "websocket.receive", "bytes": frame},
+            {"type": "websocket.receive", "text": json.dumps({"type": "session.stop"})},
+        ]
+        idx = 0
+        sent: list[dict[str, Any]] = []
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal idx
+            if idx < len(incoming):
+                msg = incoming[idx]
+                idx += 1
+                return msg
+            await asyncio.sleep(0.5)
+            return {"type": "websocket.disconnect", "code": 1000}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            sent.append(msg)
+
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/v1/realtime/transcription",
+            "raw_path": b"/v1/realtime/transcription",
+            "query_string": b"",
+            "headers": [],
+            "state": {},
+        }
+        try:
+            await asyncio.wait_for(app1(scope, _receive, _send), timeout=2.0)
+        finally:
+            await app1.state.registry.close_all()
+        return sent
+
+    sent_msgs = asyncio.run(_run_pipelined())
+    json_events = [json.loads(m["text"]) for m in sent_msgs if m.get("type") == "websocket.send" and "text" in m]
+    closed_events = [e for e in json_events if e.get("type") == "session.closed"]
+    assert len(closed_events) == 1, f"Expected session.closed after pipelined stop, got {json_events}"
+    assert closed_events[0]["reason"] == "client_stop"
+    assert closed_events[0]["audio_bytes"] == len(frame)
+    close_frames = [m for m in sent_msgs if m.get("type") == "websocket.close"]
+    assert close_frames and close_frames[-1]["code"] == 1000
+
+    # 2. Client disconnect immediately after session.stop must not cause RuntimeError / engine_error 500.
+    class _SlowFinishSession(_FakeRealtimeSession):
+        async def finish(self) -> None:
+            await asyncio.sleep(0.05)
+            await super().finish()
+
+    class _SlowFinishEngine(FakeRealtimeTranscriptionEngine):
+        async def open_session(self, config: RealtimeSessionConfig) -> RealtimeSession:
+            return _SlowFinishSession(config, utterance_bytes=640, frame_delay_s=0.0)
+
+    app2 = build_app(tmp_path / "stop_disc", engines={"realtime_transcription": _SlowFinishEngine()})
+
+    async def _run_stop_then_disconnect() -> None:
+        await app2.state.registry.warm_all(timeout_s=2.0)
+        ready_seen = asyncio.Event()
+        stage = 0
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal stage
+            stage += 1
+            if stage == 1:
+                return {"type": "websocket.connect"}
+            if stage == 2:
+                return {"type": "websocket.receive", "text": json.dumps({"type": "session.update", "session": {"sample_rate": 16000}})}
+            if stage == 3:
+                await ready_seen.wait()
+                return {"type": "websocket.receive", "text": json.dumps({"type": "session.stop"})}
+            # Immediately return disconnect on the same tick as audio_queue.put(None).
+            return {"type": "websocket.disconnect", "code": 1001}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            if msg.get("type") == "websocket.send" and "text" in msg:
+                if json.loads(msg["text"]).get("type") == "session.ready":
+                    ready_seen.set()
+
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/v1/realtime/transcription",
+            "raw_path": b"/v1/realtime/transcription",
+            "query_string": b"",
+            "headers": [],
+            "state": {},
+        }
+        try:
+            await asyncio.wait_for(app2(scope, _receive, _send), timeout=2.0)
+        finally:
+            await app2.state.registry.close_all()
+
+    asyncio.run(_run_stop_then_disconnect())
+    rec = json.loads((tmp_path / "stop_disc" / "calls.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert rec["status_code"] != 500
+    assert rec.get("error_code") != "engine_error"
+
+
+def test_realtime_rejects_odd_and_oversized_container_first_frames(tmp_path: Path) -> None:
+    """Container headers must be rejected fatally (1003) even when the first frame is odd-sized or oversized."""
+    app = build_app(
+        tmp_path,
+        engines={"realtime_transcription": FakeRealtimeTranscriptionEngine()},
+        realtime_max_frame_bytes=32,
+    )
+    with TestClient(app) as client:
+        # 1. Odd-length WAV header (15 bytes).
+        with client.websocket_connect("/v1/realtime/transcription") as ws_odd:
+            ws_odd.send_json({"type": "session.update", "session": {"sample_rate": 16000}})
+            assert ws_receive_json(ws_odd)["type"] == "session.ready"
+            ws_odd.send_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt")
+            err = ws_receive_json(ws_odd)
+            assert err["error"]["code"] == "invalid_audio_format"
+            assert err["error"]["recoverable"] is False
+            cls = ws_receive_json(ws_odd)
+            assert cls["type"] == "session.closed"
+            assert cls["reason"] == "invalid_audio_format"
+            assert ws_expect_close(ws_odd) == 1003
+
+        # 2. Oversized WAV header (64 bytes > max_frame_bytes=32).
+        with client.websocket_connect("/v1/realtime/transcription") as ws_big:
+            ws_big.send_json({"type": "session.update", "session": {"sample_rate": 16000}})
+            assert ws_receive_json(ws_big)["type"] == "session.ready"
+            ws_big.send_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 48)
+            err = ws_receive_json(ws_big)
+            assert err["error"]["code"] == "invalid_audio_format"
+            assert err["error"]["recoverable"] is False
+            cls = ws_receive_json(ws_big)
+            assert cls["type"] == "session.closed"
+            assert cls["reason"] == "invalid_audio_format"
+            assert ws_expect_close(ws_big) == 1003
+
+        # 3. Pre-init JSON array returns invalid_message (matching docs/live-protocol.md).
+        with client.websocket_connect("/v1/realtime/transcription") as ws_arr:
+            ws_arr.send_text("[1, 2, 3]")
+            err_arr = ws_receive_json(ws_arr)
+            assert err_arr["error"]["code"] == "invalid_message"
+            assert err_arr["error"]["recoverable"] is True
+            ws_arr.send_json({"type": "session.stop"})
+            assert ws_receive_json(ws_arr)["type"] == "session.closed"
+            assert ws_expect_close(ws_arr) == 1000
+
+
+def test_realtime_prefetched_is_bounded_and_replay_yields_to_feeder(tmp_path: Path) -> None:
+    """Prefetched buffer must stay bounded during engine waits and yield during replay so fast engines do not overflow."""
+    frame = b"\x00\x01" * 320  # 640 bytes
+
+    class _SlowOpenEngine(FakeRealtimeTranscriptionEngine):
+        def __init__(self, delay_s: float) -> None:
+            super().__init__(utterance_bytes=640)
+            self._open_delay_s = delay_s
+            self.on_open_done: Any = None
+
+        async def open_session(self, config: RealtimeSessionConfig) -> RealtimeSession:
+            await asyncio.sleep(self._open_delay_s)
+            if self.on_open_done is not None:
+                self.on_open_done()
+            return await super().open_session(config)
+
+    # 1. Replay yields so 6 pipelined frames with max_queue_frames=2 and policy='close' do NOT trigger false overflow.
+    app_replay = build_app(
+        tmp_path / "replay",
+        engines={"realtime_transcription": _SlowOpenEngine(0.04)},
+        realtime_max_queue_frames=2,
+        realtime_backpressure_policy="close",
+    )
+    with TestClient(app_replay) as client:
+        with client.websocket_connect("/v1/realtime/transcription") as ws:
+            ws.send_json({"type": "session.update", "session": {"sample_rate": 16000}})
+            for _ in range(6):
+                ws.send_bytes(frame)
+            ws.send_json({"type": "session.stop"})
+            events = []
+            while True:
+                ev = ws_receive_json(ws)
+                events.append(ev)
+                if ev["type"] == "session.closed":
+                    break
+            assert ws_expect_close(ws) == 1000
+            assert not any(e.get("type") == "session.error" for e in events), f"Unexpected error events: {events}"
+            assert events[-1]["reason"] == "client_stop"
+            assert events[-1]["dropped_frames"] == 0
+            assert events[-1]["audio_bytes"] == 6 * len(frame)
+
+    # 2. Prefetched buffer is capped while open_session is running (does not drain unbounded messages).
+    eng_cap = _SlowOpenEngine(0.06)
+    app_cap = build_app(
+        tmp_path / "cap",
+        engines={"realtime_transcription": eng_cap},
+        realtime_max_queue_frames=2,
+        realtime_backpressure_policy="close",
+    )
+
+    async def _run_cap_check() -> int:
+        await app_cap.state.registry.warm_all(timeout_s=2.0)
+        frames_read = 0
+        frames_read_when_open_finished = -1
+        eng_cap.on_open_done = lambda: None
+
+        def _record_open_done() -> None:
+            nonlocal frames_read_when_open_finished
+            frames_read_when_open_finished = frames_read
+
+        eng_cap.on_open_done = _record_open_done
+        stage = 0
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal stage, frames_read
+            stage += 1
+            if stage == 1:
+                return {"type": "websocket.connect"}
+            if stage == 2:
+                return {"type": "websocket.receive", "text": json.dumps({"type": "session.update", "session": {"sample_rate": 16000}})}
+            if frames_read < 15:
+                frames_read += 1
+                await asyncio.sleep(0)
+                return {"type": "websocket.receive", "bytes": frame}
+            if frames_read == 15:
+                frames_read += 1
+                return {"type": "websocket.receive", "text": json.dumps({"type": "session.stop"})}
+            await asyncio.sleep(0.5)
+            return {"type": "websocket.disconnect", "code": 1000}
+
+        async def _send(_msg: dict[str, Any]) -> None:
+            return None
+
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/v1/realtime/transcription",
+            "raw_path": b"/v1/realtime/transcription",
+            "query_string": b"",
+            "headers": [],
+            "state": {},
+        }
+        try:
+            await asyncio.wait_for(app_cap(scope, _receive, _send), timeout=2.0)
+        finally:
+            await app_cap.state.registry.close_all()
+        return frames_read_when_open_finished
+
+    read_during_open = asyncio.run(_run_cap_check())
+    assert 0 <= read_during_open <= 4, f"Expected prefetched cap near max_queue_frames=2, but {read_during_open} frames were drained during open_session"
+
+
+def test_realtime_push_audio_timeout_emits_engine_timeout(tmp_path: Path) -> None:
+    """A hung session.push_audio call must time out with engine_timeout and close 1011."""
+    class _HungPushSession(_FakeRealtimeSession):
+        async def push_audio(self, pcm_bytes: bytes) -> None:
+            await asyncio.Event().wait()
+
+    class _HungPushEngine(FakeRealtimeTranscriptionEngine):
+        async def open_session(self, config: RealtimeSessionConfig) -> RealtimeSession:
+            return _HungPushSession(config, utterance_bytes=640, frame_delay_s=0.0)
+
+    app = build_app(
+        tmp_path,
+        engines={"realtime_transcription": _HungPushEngine()},
+        health_probe_timeout_s=0.15,
+        realtime_stop_flush_timeout_s=0.5,
+    )
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/realtime/transcription") as ws:
+            ws.send_json({"type": "session.update", "session": {"sample_rate": 16000}})
+            assert ws_receive_json(ws)["type"] == "session.ready"
+            ws.send_bytes(b"\x00\x01" * 64)
+            err = ws_receive_json(ws, timeout_s=0.6)
+            cls = ws_receive_json(ws, timeout_s=0.6)
+            assert err["type"] == "session.error"
+            assert err["error"]["code"] == "engine_timeout"
+            assert err["error"]["recoverable"] is False
+            assert cls["type"] == "session.closed"
+            assert cls["reason"] == "engine_timeout"
+            assert ws_expect_close(ws, timeout_s=0.6) == 1011
+
+
+def test_realtime_cancelled_handler_client_disconnect_and_fatal_engine_event(tmp_path: Path) -> None:
+    """Cancelled handler logs cancelled/499 (no ws_close_code); client disconnect omits ws_close_code; fatal engine error closes."""
+    # 1. Cancelled WebSocket handler task (simulating uvicorn shutdown cancel).
+    app_cancel = build_app(tmp_path / "cancel", engines={"realtime_transcription": FakeRealtimeTranscriptionEngine()})
+
+    async def _run_cancel() -> None:
+        await app_cancel.state.registry.warm_all(timeout_s=2.0)
+        ready = asyncio.Event()
+        stage = 0
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal stage
+            stage += 1
+            if stage == 1:
+                return {"type": "websocket.connect"}
+            if stage == 2:
+                return {"type": "websocket.receive", "text": json.dumps({"type": "session.update", "session": {"sample_rate": 16000}})}
+            await asyncio.Event().wait()
+            return {"type": "websocket.disconnect", "code": 1006}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            if msg.get("type") == "websocket.send" and "text" in msg:
+                if json.loads(msg["text"]).get("type") == "session.ready":
+                    ready.set()
+
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/v1/realtime/transcription",
+            "raw_path": b"/v1/realtime/transcription",
+            "query_string": b"",
+            "headers": [],
+            "state": {},
+        }
+        task = asyncio.create_task(app_cancel(scope, _receive, _send))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=2.0)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        finally:
+            await app_cancel.state.registry.close_all()
+
+    asyncio.run(_run_cancel())
+    cancel_rec = json.loads((tmp_path / "cancel" / "calls.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert cancel_rec["outcome"] == "cancelled"
+    assert cancel_rec["status_code"] == 499
+    assert "ws_close_code" not in cancel_rec
+
+    # 2. Abrupt client disconnect omits ws_close_code (server sent no close frame).
+    app_disc = build_app(tmp_path / "disc", engines={"realtime_transcription": FakeRealtimeTranscriptionEngine()})
+    with TestClient(app_disc) as client:
+        with client.websocket_connect("/v1/realtime/transcription") as ws:
+            ws.send_json({"type": "session.update", "session": {"sample_rate": 16000}})
+            assert ws_receive_json(ws)["type"] == "session.ready"
+    disc_rec = json.loads((tmp_path / "disc" / "calls.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert disc_rec["outcome"] == "cancelled"
+    assert disc_rec["status_code"] == 499
+    assert "ws_close_code" not in disc_rec
+
+    # 3. Engine-emitted non-recoverable session.error is followed by session.closed and close 1011.
+    class _FatalEventSession(_FakeRealtimeSession):
+        async def push_audio(self, pcm_bytes: bytes) -> None:
+            self._emit(
+                "session.error",
+                {"error": {"code": "decoder_fatal", "message": "fatal engine failure", "recoverable": False}},
+            )
+
+    class _FatalEventEngine(FakeRealtimeTranscriptionEngine):
+        async def open_session(self, config: RealtimeSessionConfig) -> RealtimeSession:
+            return _FatalEventSession(config, utterance_bytes=640, frame_delay_s=0.0)
+
+    app_fatal = build_app(tmp_path / "fatal", engines={"realtime_transcription": _FatalEventEngine()})
+    with TestClient(app_fatal) as client:
+        with client.websocket_connect("/v1/realtime/transcription") as ws:
+            ws.send_json({"type": "session.update", "session": {"sample_rate": 16000}})
+            assert ws_receive_json(ws)["type"] == "session.ready"
+            ws.send_bytes(b"\x00\x01" * 64)
+            err = ws_receive_json(ws)
+            cls = ws_receive_json(ws)
+            assert err["type"] == "session.error"
+            assert err["error"]["code"] == "decoder_fatal"
+            assert err["error"]["recoverable"] is False
+            assert cls["type"] == "session.closed"
+            assert cls["reason"] == "engine_error"
+            assert ws_expect_close(ws) == 1011

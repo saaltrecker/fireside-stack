@@ -37,6 +37,7 @@ from gateway.errors import (
 )
 from gateway.logging import CallLogger
 from gateway.routes.chat import (
+    STREAM_DISCONNECTED,
     STREAM_END,
     ReasoningStreamFilter,
     _anext_chunk,
@@ -51,6 +52,7 @@ from gateway.routes.chat import (
 )
 from gateway.runtime import (
     EngineRegistry,
+    _watch_disconnect,
     cancel_tasks_bounded,
     effective_deadline,
     mark_call_logged,
@@ -140,19 +142,20 @@ def translate_responses_to_chat(body: Any) -> tuple[dict[str, Any], bool, list[s
                     raise InvalidRequestError(
                         f"input[{idx}] of type 'function_call' requires string call_id, name, and arguments."
                     )
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": call_id,
-                                "type": "function",
-                                "function": {"name": name, "arguments": arguments},
-                            }
-                        ],
-                    }
-                )
+                tc_obj = {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }
+                if (
+                    messages
+                    and messages[-1].get("role") == "assistant"
+                    and messages[-1].get("content") is None
+                    and isinstance(messages[-1].get("tool_calls"), list)
+                ):
+                    messages[-1]["tool_calls"].append(tc_obj)
+                else:
+                    messages.append({"role": "assistant", "content": None, "tool_calls": [tc_obj]})
             elif item_type == "function_call_output":
                 call_id = item.get("call_id")
                 output = item.get("output")
@@ -337,7 +340,7 @@ def _chat_result_to_response_object(chat_result: dict[str, Any]) -> dict[str, An
             {
                 "id": f"fc_{uuid.uuid4().hex[:12]}",
                 "type": "function_call",
-                "status": "completed",
+                "status": item_status,
                 "call_id": tc.get("id", ""),
                 "name": fn.get("name", ""),
                 "arguments": fn.get("arguments", "{}"),
@@ -540,12 +543,13 @@ async def create_response(request: Request) -> Any:
         error_code: str | None = None
         stream_finished = False
         chunk_queue, pump_task = start_stream_pump(stream_iter)
+        disconnect_task: asyncio.Task[bool] | None = asyncio.create_task(_watch_disconnect(request))
 
         def _sse_event(event_name: str, payload: dict[str, Any]) -> str:
             nonlocal seq
             out = {"sequence_number": seq, **payload}
             seq += 1
-            return f"event: {event_name}\ndata: {json.dumps(out, ensure_ascii=False)}\n\n"
+            return f"event: {event_name}\ndata: {json.dumps(out, ensure_ascii=True)}\n\n"
 
         base_resp: dict[str, Any] = {
             "id": resp_id,
@@ -712,7 +716,12 @@ async def create_response(request: Request) -> Any:
                         stream_finished = True
                         return
                     try:
-                        raw_chunk, pump_exc = await next_pumped_chunk(chunk_queue, rem)
+                        raw_chunk, pump_exc = await next_pumped_chunk(
+                            chunk_queue,
+                            rem,
+                            pump_task=pump_task,
+                            disconnect_task=disconnect_task,
+                        )
                     except asyncio.TimeoutError:
                         outcome = "timeout"
                         status_code = 504
@@ -726,6 +735,12 @@ async def create_response(request: Request) -> Any:
                             },
                         }
                         yield _sse_event("response.failed", {"type": "response.failed", "response": failed})
+                        stream_finished = True
+                        return
+                    if raw_chunk is STREAM_DISCONNECTED:
+                        outcome = "cancelled"
+                        status_code = 499
+                        error_code = "client_disconnected"
                         stream_finished = True
                         return
                     if pump_exc is not None:
@@ -857,13 +872,14 @@ async def create_response(request: Request) -> Any:
                         "type": "response.function_call_arguments.done",
                         "item_id": tc.item_id,
                         "output_index": tc.output_index,
+                        "name": tc.name,
                         "arguments": full_args,
                     },
                 )
                 done_fc = {
                     "id": tc.item_id,
                     "type": "function_call",
-                    "status": "completed",
+                    "status": final_item_status,
                     "call_id": tc.call_id,
                     "name": tc.name,
                     "arguments": full_args,
@@ -923,8 +939,12 @@ async def create_response(request: Request) -> Any:
             yield _sse_event("response.failed", {"type": "response.failed", "response": failed})
             stream_finished = True
         finally:
-            if not pump_task.done():
-                pump_task.cancel()
+            bg_tasks: list[asyncio.Task[Any]] = [pump_task]
+            if disconnect_task is not None:
+                bg_tasks.append(disconnect_task)
+            for t in bg_tasks:
+                if not t.done():
+                    t.cancel()
             call_logger.record(
                 job="responses",
                 engine=engine.engine_label,
@@ -936,7 +956,7 @@ async def create_response(request: Request) -> Any:
                 error_code=error_code,
             )
             try:
-                await cancel_tasks_bounded([pump_task], timeout_s=0.5)
+                await cancel_tasks_bounded(bg_tasks, timeout_s=0.5)
             except (asyncio.CancelledError, GeneratorExit):
                 pass
 

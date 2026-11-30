@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import math
 import time
 from collections import defaultdict
@@ -39,6 +40,7 @@ from gateway.runtime import (
 )
 
 router = APIRouter(dependencies=[Depends(require_auth)])
+_logger = logging.getLogger(__name__)
 
 VALID_OFFSET_UNITS: frozenset[str] = frozenset({"codepoint", "utf16"})
 VALID_OPERATORS: frozenset[str] = frozenset({"replace", "redact", "mask", "hash", "keep"})
@@ -68,6 +70,16 @@ def codepoint_to_utf16(text: str, start: int, end: int) -> tuple[int, int]:
     u16_start = len(text[:start].encode("utf-16-le")) // 2
     u16_len = len(text[start:end].encode("utf-16-le")) // 2
     return u16_start, u16_start + u16_len
+
+
+def codepoint_to_utf16_table(text: str) -> list[int]:
+    """Build an O(n) cumulative table mapping every Python str index to UTF-16 code units."""
+    offsets = [0] * (len(text) + 1)
+    u16_pos = 0
+    for idx, ch in enumerate(text):
+        u16_pos += 2 if ord(ch) > 0xFFFF else 1
+        offsets[idx + 1] = u16_pos
+    return offsets
 
 
 def utf16_to_codepoint_map(text: str) -> dict[int, int]:
@@ -118,16 +130,16 @@ def split_chunks_with_overlap(text: str, chunk_chars: int, overlap_chars: int) -
 
 
 def merge_chunk_entities(entities: list[PIIEntity]) -> list[PIIEntity]:
-    """Deduplicate and merge overlapping spans per ``entity_type`` in O(n log n) time.
+    """Deduplicate and drop strictly contained overlapping spans per ``entity_type`` in O(n log n) time.
 
     Overlapping detections of DIFFERENT entity types (for example ``URL`` and
     ``EMAIL_ADDRESS``) are both preserved in ``/v1/pii/analyze`` output.
     Within the same ``entity_type``:
     - Exact duplicate spans keep the highest raw score.
-    - A shorter span strictly contained in a longer span (typical at a chunk cut) is
+    - A shorter span strictly contained in a surviving longer span (typical at a chunk cut) is
       superseded by the complete containing span.
-    - Remaining partial overlaps of the same type prefer the higher raw score, then
-      longer span.
+    - Remaining partial overlaps (neither span containing the other) are both preserved so no
+      detected span is dropped and raw engine scores remain unchanged.
     """
     if not entities:
         return []
@@ -140,71 +152,123 @@ def merge_chunk_entities(entities: list[PIIEntity]) -> list[PIIEntity]:
         if prev is None or ent.score > prev.score:
             by_exact[key] = ent
 
-    # 2. Group by entity_type and sweep once per type in O(n log n).
+    # 2. Group by entity_type and drop only strictly contained spans in O(n log n).
     by_type: dict[str, list[PIIEntity]] = defaultdict(list)
     for ent in by_exact.values():
         by_type[ent.entity_type].append(ent)
 
     chosen: list[PIIEntity] = []
     for group in by_type.values():
-        # Step A: drop strictly contained same-type spans in one pass.
         group.sort(key=lambda e: (e.start, -e.end))
-        non_contained: list[PIIEntity] = []
         max_end = -1
         for ent in group:
             if ent.end <= max_end:
                 continue
-            non_contained.append(ent)
+            chosen.append(ent)
             max_end = ent.end
-
-        # Step B: resolve remaining same-type partial overlaps in one pass.
-        kept: list[PIIEntity] = []
-        for ent in non_contained:
-            if not kept or ent.start >= kept[-1].end:
-                kept.append(ent)
-            else:
-                prev = kept[-1]
-                if (ent.score, ent.end - ent.start) > (prev.score, prev.end - prev.start):
-                    kept[-1] = ent
-        chosen.extend(kept)
 
     chosen.sort(key=lambda e: (e.start, -e.end, e.entity_type))
     return chosen
 
 
-def resolve_anonymize_entities(entities: list[PIIEntity]) -> list[PIIEntity]:
-    """Resolve overlapping spans for anonymization in O(n log n) while preserving full coverage.
+def _operator_hiding_tier(op_cfg: dict[str, Any], span_len: int) -> int:
+    """Rank an operator's hiding strength on a single span of length ``span_len``.
 
-    Every character belonging to any submitted span is guaranteed to be covered by a
-    resulting non-overlapping span so no portion of a submitted span is left in clear text.
+    2 = full-hiding (redact, replace, hash, or mask covering the whole span)
+    1 = partial-hiding (mask with 0 < chars_to_mask < span_len)
+    0 = non-hiding (keep, or mask with chars_to_mask == 0)
+    """
+    op_type = str(op_cfg.get("type", "replace")).strip().lower()
+    if op_type in ("redact", "replace", "hash"):
+        return 2
+    if op_type == "keep":
+        return 0
+    raw_count = op_cfg.get("chars_to_mask")
+    if raw_count is None or raw_count >= span_len:
+        return 2
+    if raw_count > 0:
+        return 1
+    return 0
+
+
+def _resolve_anonymize_plans(
+    entities: list[PIIEntity],
+    anonymizers: dict[str, dict[str, Any]] | None = None,
+) -> list[tuple[PIIEntity, dict[str, Any]]]:
+    """Resolve overlapping spans into non-overlapping anonymization plans in O(n log n).
+
+    Overlap rule (enforced so no span submitted with a hiding operator can leak clear text):
+    - Overlapping spans (nested, partial, or chained) are grouped into one union span
+      ``[min_start, max_end)``.
+    - Each member's configured operator is ranked by hiding strength: full-hiding
+      (``redact``, ``replace``, ``hash``, or a ``mask`` covering that span) > partial-hiding
+      (``mask`` with ``chars_to_mask > 0``) > non-hiding (``keep``, or ``mask`` with
+      ``chars_to_mask == 0``).
+    - Within the highest strength tier present in the group, the highest-scoring span wins
+      (ties broken by longer span, earlier start, then entity type).
+    - When a multi-span overlap has a hiding ``mask`` winner (tier > 0), masking is applied to
+      the full union span (preserving ``masking_char``) so neither ``from_end`` nor a smaller
+      ``chars_to_mask`` can leave any part of a submitted hiding span in clear text.
     """
     if not entities:
         return []
 
+    anon_map = anonymizers or {}
+    default_op: dict[str, Any] = anon_map.get("DEFAULT") or {"type": "replace"}
     ordered = sorted(entities, key=lambda e: (e.start, -e.end, -e.score, e.entity_type))
-    resolved: list[PIIEntity] = []
+
+    clusters: list[tuple[int, int, list[PIIEntity]]] = []
     for ent in ordered:
-        if not resolved:
-            resolved.append(ent)
-            continue
-        prev = resolved[-1]
-        if ent.start >= prev.end:
-            resolved.append(ent)
-            continue
-        if ent.end <= prev.end:
-            # Already fully covered by prev; keep higher-scoring label only on exact match.
-            if ent.start == prev.start and ent.end == prev.end and ent.score > prev.score:
-                resolved[-1] = ent
-            continue
-        # Partial overlap (prev.start < ent.start < prev.end < ent.end): cover the full union.
-        winner_type = ent.entity_type if ent.score > prev.score else prev.entity_type
-        resolved[-1] = PIIEntity(
-            entity_type=winner_type,
-            start=prev.start,
-            end=ent.end,
-            score=max(prev.score, ent.score),
+        if not clusters or ent.start >= clusters[-1][1]:
+            clusters.append((ent.start, ent.end, [ent]))
+        else:
+            c_start, c_end, members = clusters[-1]
+            members.append(ent)
+            if ent.end > c_end:
+                clusters[-1] = (c_start, ent.end, members)
+
+    plans: list[tuple[PIIEntity, dict[str, Any]]] = []
+    for c_start, c_end, members in clusters:
+        best_key: tuple[int, float, int, int, str] | None = None
+        winner_ent = members[0]
+        winner_op = default_op
+        winner_tier = 0
+        for ent in members:
+            op_cfg = anon_map.get(ent.entity_type) or default_op
+            tier = _operator_hiding_tier(op_cfg, ent.end - ent.start)
+            key = (-tier, -ent.score, -(ent.end - ent.start), ent.start, ent.entity_type)
+            if best_key is None or key < best_key:
+                best_key = key
+                winner_ent = ent
+                winner_op = op_cfg
+                winner_tier = tier
+
+        effective_op = winner_op
+        if (
+            len(members) > 1
+            and winner_tier > 0
+            and str(winner_op.get("type", "")).strip().lower() == "mask"
+        ):
+            effective_op = dict(winner_op)
+            effective_op["chars_to_mask"] = None
+            effective_op["from_end"] = False
+
+        merged = PIIEntity(
+            entity_type=winner_ent.entity_type,
+            start=c_start,
+            end=c_end,
+            score=winner_ent.score,
         )
-    return resolved
+        plans.append((merged, effective_op))
+    return plans
+
+
+def resolve_anonymize_entities(
+    entities: list[PIIEntity],
+    anonymizers: dict[str, dict[str, Any]] | None = None,
+) -> list[PIIEntity]:
+    """Resolve overlapping spans for anonymization in O(n log n) while preserving full coverage."""
+    return [ent for ent, _ in _resolve_anonymize_plans(entities, anonymizers)]
 
 
 def _validate_operator_config(op_cfg: dict[str, Any], label: str) -> None:
@@ -221,8 +285,10 @@ def _validate_operator_config(op_cfg: dict[str, Any], label: str) -> None:
             style="flat",
         )
     if op_type == "replace":
-        if "new_value" in op_cfg and op_cfg["new_value"] is not None and not isinstance(op_cfg["new_value"], str):
-            raise InvalidRequestError(f"Operator '{label}' field 'new_value' must be a string.", style="flat")
+        if "new_value" in op_cfg and op_cfg["new_value"] is not None:
+            if not isinstance(op_cfg["new_value"], str):
+                raise InvalidRequestError(f"Operator '{label}' field 'new_value' must be a string.", style="flat")
+            _validate_utf8(op_cfg["new_value"], f"anonymizers.{label}.new_value")
     elif op_type == "hash":
         raw_htype = op_cfg.get("hash_type")
         if raw_htype is not None:
@@ -231,13 +297,16 @@ def _validate_operator_config(op_cfg: dict[str, Any], label: str) -> None:
                     f"Unsupported hash_type {raw_htype!r}; expected one of: sha256, sha512.",
                     style="flat",
                 )
-        if "salt" in op_cfg and op_cfg["salt"] is not None and not isinstance(op_cfg["salt"], str):
-            raise InvalidRequestError(f"Operator '{label}' field 'salt' must be a string.", style="flat")
+        if "salt" in op_cfg and op_cfg["salt"] is not None:
+            if not isinstance(op_cfg["salt"], str):
+                raise InvalidRequestError(f"Operator '{label}' field 'salt' must be a string.", style="flat")
+            _validate_utf8(op_cfg["salt"], f"anonymizers.{label}.salt")
     elif op_type == "mask":
         if "masking_char" in op_cfg and op_cfg["masking_char"] is not None:
             mc = op_cfg["masking_char"]
             if not isinstance(mc, str) or len(mc) != 1:
                 raise InvalidRequestError("Mask operator 'masking_char' must be a single character.", style="flat")
+            _validate_utf8(mc, f"anonymizers.{label}.masking_char")
         if "from_end" in op_cfg and not isinstance(op_cfg["from_end"], bool):
             raise InvalidRequestError("Mask operator 'from_end' must be a boolean.", style="flat")
         if "chars_to_mask" in op_cfg and op_cfg["chars_to_mask"] is not None:
@@ -333,7 +402,10 @@ async def analyze_pii(request: Request) -> JSONResponse:
         raw_threshold = 0.0
     if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, (int, float)):
         raise InvalidRequestError("Field 'score_threshold' must be a number in [0.0, 1.0].", style="flat")
-    score_threshold = float(raw_threshold)
+    try:
+        score_threshold = float(raw_threshold)
+    except OverflowError as exc:
+        raise InvalidRequestError("Field 'score_threshold' must be between 0.0 and 1.0.", style="flat") from exc
     if not math.isfinite(score_threshold) or not (0.0 <= score_threshold <= 1.0):
         raise InvalidRequestError("Field 'score_threshold' must be between 0.0 and 1.0.", style="flat")
 
@@ -371,8 +443,9 @@ async def analyze_pii(request: Request) -> JSONResponse:
     chunks = split_chunks_with_overlap(text, settings.pii_chunk_chars, settings.pii_chunk_overlap_chars)
     deadline_at = time.monotonic() + deadline_s
 
-    async def _run_chunks_and_merge() -> list[PIIEntity]:
+    async def _run_chunks_and_merge() -> tuple[list[dict[str, Any]], int]:
         collected: list[PIIEntity] = []
+        dropped_invalid = 0
         for chunk_offset, chunk_text in chunks:
             rem = deadline_at - time.monotonic()
             if rem <= 0:
@@ -384,29 +457,52 @@ async def analyze_pii(request: Request) -> JSONResponse:
                 timeout_s=rem,
             )
             for ent in found:
-                abs_start = chunk_offset + ent.start
-                abs_end = chunk_offset + ent.end
-                raw_score = float(ent.score)
+                try:
+                    raw_score = float(ent.score)
+                except (TypeError, ValueError, OverflowError):
+                    dropped_invalid += 1
+                    continue
                 if not math.isfinite(raw_score):
+                    dropped_invalid += 1
+                    continue
+                if not (0 <= ent.start < ent.end <= len(chunk_text)):
+                    dropped_invalid += 1
                     continue
                 # Filter by score_threshold BEFORE merging so a lower-scoring containing span
                 # cannot suppress a higher-scoring span that meets the threshold.
                 if raw_score < score_threshold:
                     continue
-                if 0 <= abs_start < abs_end <= len(text):
-                    # Preserve engine score verbatim (never rescale or invent).
-                    collected.append(
-                        PIIEntity(
-                            entity_type=ent.entity_type,
-                            start=abs_start,
-                            end=abs_end,
-                            score=raw_score,
-                        )
+                abs_start = chunk_offset + ent.start
+                abs_end = chunk_offset + ent.end
+                # Preserve engine score verbatim (never rescale or invent).
+                collected.append(
+                    PIIEntity(
+                        entity_type=ent.entity_type,
+                        start=abs_start,
+                        end=abs_end,
+                        score=raw_score,
                     )
-        return merge_chunk_entities(collected)
+                )
+        merged = merge_chunk_entities(collected)
+        u16_offsets = codepoint_to_utf16_table(text) if (offset_unit == "utf16" and merged) else None
+        out_results: list[dict[str, Any]] = []
+        for ent in merged:
+            if u16_offsets is not None:
+                s_out, e_out = u16_offsets[ent.start], u16_offsets[ent.end]
+            else:
+                s_out, e_out = ent.start, ent.end
+            out_results.append(
+                {
+                    "entity_type": ent.entity_type,
+                    "start": s_out,
+                    "end": e_out,
+                    "score": ent.score,
+                }
+            )
+        return out_results, dropped_invalid
 
     try:
-        merged = await run_with_deadline(
+        results, dropped_invalid = await run_with_deadline(
             _run_chunks_and_merge(),
             deadline_s=deadline_s,
             job="pii",
@@ -444,20 +540,10 @@ async def analyze_pii(request: Request) -> JSONResponse:
             style="flat",
         ) from exc
 
-    results: list[dict[str, Any]] = []
-    for ent in merged:
-        if offset_unit == "utf16":
-            s_out, e_out = codepoint_to_utf16(text, ent.start, ent.end)
-        else:
-            s_out, e_out = ent.start, ent.end
-        results.append(
-            {
-                "entity_type": ent.entity_type,
-                "start": s_out,
-                "end": e_out,
-                "score": ent.score,
-            }
-        )
+    sizes: dict[str, Any] = {"input_chars": len(text), "chunks": len(chunks), "entities": len(results)}
+    if dropped_invalid > 0:
+        _logger.warning("PII engine %s returned %d span(s) with invalid offsets or scores.", engine.engine_label, dropped_invalid)
+        sizes["dropped_invalid_spans"] = dropped_invalid
 
     resp = JSONResponse(results, status_code=200)
     call_logger.record(
@@ -466,7 +552,7 @@ async def analyze_pii(request: Request) -> JSONResponse:
         duration_ms=(time.monotonic() - t0) * 1000.0,
         outcome="ok",
         status_code=200,
-        sizes={"input_chars": len(text), "chunks": len(chunks), "entities": len(results)},
+        sizes=sizes,
     )
     mark_call_logged(request)
     return resp
@@ -552,6 +638,7 @@ async def anonymize_pii(request: Request) -> JSONResponse:
         score_raw = item.get("score")
         if not isinstance(etype, str) or not etype.strip():
             raise InvalidRequestError(f"analyzer_results[{idx}].entity_type must be a non-empty string.", style="flat")
+        _validate_utf8(etype, f"analyzer_results[{idx}].entity_type")
         if (
             isinstance(start_raw, bool)
             or isinstance(end_raw, bool)
@@ -561,10 +648,15 @@ async def anonymize_pii(request: Request) -> JSONResponse:
             raise InvalidRequestError(f"analyzer_results[{idx}] start and end must be integers.", style="flat")
         if score_raw is None:
             score_val = 0.0
-        elif isinstance(score_raw, bool) or not isinstance(score_raw, (int, float)) or not math.isfinite(float(score_raw)):
+        elif isinstance(score_raw, bool) or not isinstance(score_raw, (int, float)):
             raise InvalidRequestError(f"analyzer_results[{idx}].score must be a finite number.", style="flat")
         else:
-            score_val = float(score_raw)
+            try:
+                score_val = float(score_raw)
+            except OverflowError as exc:
+                raise InvalidRequestError(f"analyzer_results[{idx}].score must be a finite number.", style="flat") from exc
+            if not math.isfinite(score_val):
+                raise InvalidRequestError(f"analyzer_results[{idx}].score must be a finite number.", style="flat")
 
         if u16_map is not None:
             if start_raw not in u16_map or end_raw not in u16_map:
@@ -587,21 +679,27 @@ async def anonymize_pii(request: Request) -> JSONResponse:
             )
         parsed_entities.append(PIIEntity(entity_type=etype.strip(), start=start_cp, end=end_cp, score=score_val))
 
+    max_output_chars = max(settings.pii_max_chars * 4, DEFAULT_MAX_JSON_BODY_BYTES)
+
     def _anonymize_sync() -> tuple[str, list[dict[str, Any]]]:
-        resolved = resolve_anonymize_entities(parsed_entities)
-        default_op = anonymizers.get("DEFAULT") or {"type": "replace"}
+        plans = _resolve_anonymize_plans(parsed_entities, anonymizers)
         out_parts: list[str] = []
         out_items: list[dict[str, Any]] = []
         cursor = 0
         out_cursor = 0
 
-        for ent in resolved:
+        for ent, op_cfg in plans:
             prefix = text[cursor : ent.start]
+            replacement, op_name = _apply_operator(text[ent.start : ent.end], ent.entity_type, op_cfg)
+            if out_cursor + len(prefix) + len(replacement) > max_output_chars:
+                raise InvalidRequestError(
+                    f"Anonymized output exceeds maximum allowed size of {max_output_chars} characters.",
+                    code="output_too_large",
+                    style="flat",
+                )
             out_parts.append(prefix)
             out_cursor += len(prefix)
 
-            op_cfg = anonymizers.get(ent.entity_type) or default_op
-            replacement, op_name = _apply_operator(text[ent.start : ent.end], ent.entity_type, op_cfg)
             rep_start = out_cursor
             rep_end = out_cursor + len(replacement)
             out_parts.append(replacement)
@@ -618,14 +716,21 @@ async def anonymize_pii(request: Request) -> JSONResponse:
                 }
             )
 
-        out_parts.append(text[cursor:])
+        suffix = text[cursor:]
+        if out_cursor + len(suffix) > max_output_chars:
+            raise InvalidRequestError(
+                f"Anonymized output exceeds maximum allowed size of {max_output_chars} characters.",
+                code="output_too_large",
+                style="flat",
+            )
+        out_parts.append(suffix)
         anonymized_text = "".join(out_parts)
 
-        if offset_unit == "utf16":
+        if offset_unit == "utf16" and out_items:
+            u16_offsets = codepoint_to_utf16_table(anonymized_text)
             for item in out_items:
-                u16_s, u16_e = codepoint_to_utf16(anonymized_text, item["start"], item["end"])
-                item["start"] = u16_s
-                item["end"] = u16_e
+                item["start"] = u16_offsets[item["start"]]
+                item["end"] = u16_offsets[item["end"]]
 
         return anonymized_text, out_items
 
@@ -638,7 +743,11 @@ async def anonymize_pii(request: Request) -> JSONResponse:
             style="flat",
         )
     except GatewayError as exc:
-        outcome = "timeout" if exc.status_code == 504 else ("cancelled" if exc.status_code == 499 else "error")
+        outcome = (
+            "timeout"
+            if exc.status_code == 504
+            else ("cancelled" if exc.status_code == 499 else ("rejected" if 400 <= exc.status_code < 500 else "error"))
+        )
         call_logger.record(
             job="pii",
             engine=engine.engine_label,

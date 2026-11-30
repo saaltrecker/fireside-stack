@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -30,6 +31,12 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.datastructures import FormData
 from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect
+
+try:
+    from python_multipart.exceptions import FormParserError
+except ImportError:  # pragma: no cover
+    FormParserError = ValueError  # type: ignore[misc,assignment]
 
 from gateway.auth import require_auth
 from gateway.config import Settings
@@ -39,6 +46,7 @@ from gateway.engines.base import (
     TranscriptionRequest,
 )
 from gateway.errors import (
+    ClientDisconnectedError,
     ConflictError,
     DeadlineExceededError,
     GatewayError,
@@ -50,6 +58,7 @@ from gateway.errors import (
 from gateway.logging import CallLogger
 from gateway.runtime import (
     EngineRegistry,
+    _await_bounded,
     cancel_tasks_bounded,
     effective_deadline,
     mark_call_logged,
@@ -118,13 +127,27 @@ def _safe_unlink(path: Path | None) -> bool:
         return False
 
 
-async def _safe_aclose(it: Any) -> None:
+async def _safe_aclose(it: Any, *, timeout_s: float = 0.15) -> None:
     aclose = getattr(it, "aclose", None)
     if callable(aclose):
         try:
-            await aclose()
+            await _await_bounded(aclose(), timeout_s=timeout_s, cancel_timeout_s=0.1)
         except Exception:
             pass
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        if reparse and (attrs & reparse):
+            return True
+    except OSError:
+        return True
+    return False
 
 
 async def _anext_chunk(it: AsyncIterator[TranscriptionChunk]) -> TranscriptionChunk:
@@ -141,7 +164,11 @@ class _UploadTooLarge(MultiPartException):
 
 
 class _BoundedMultiPartParser(MultiPartParser):
-    """Starlette MultiPartParser subclass that stops reading before spooling oversized files."""
+    """Starlette MultiPartParser subclass that stops reading once uploaded file bytes exceed the cap.
+
+    At most the configured file limit is spooled before rejecting an oversize upload
+    (requests with an oversize Content-Length header are rejected before parsing).
+    """
 
     def __init__(
         self,
@@ -151,7 +178,7 @@ class _BoundedMultiPartParser(MultiPartParser):
         max_file_bytes: int,
         hint: str,
         max_files: int = 2,
-        max_fields: int = 64,
+        max_fields: int = 600,
         max_part_size: int = 256 * 1024,
     ) -> None:
         super().__init__(
@@ -232,18 +259,35 @@ async def _parse_bounded_multipart(
         if deadline_s is None:
             return await _do_parse()
         parse_task = asyncio.create_task(_do_parse())
-        done, _ = await asyncio.wait({parse_task}, timeout=deadline_s)
-        if parse_task in done:
-            return parse_task.result()
-        await cancel_tasks_bounded([parse_task], timeout_s=0.5)
-        raise DeadlineExceededError(job, deadline_s, hint=hint)
+        try:
+            done, _ = await asyncio.wait({parse_task}, timeout=deadline_s)
+            if parse_task in done:
+                return parse_task.result()
+            await cancel_tasks_bounded([parse_task], timeout_s=0.5)
+            raise DeadlineExceededError(job, deadline_s, hint=hint)
+        except asyncio.CancelledError:
+            await cancel_tasks_bounded([parse_task], timeout_s=0.5)
+            raise
+    except ClientDisconnect as exc:
+        raise ClientDisconnectedError(job) from exc
     except _UploadTooLarge as exc:
         raise PayloadTooLargeError(
             f"Uploaded audio exceeds limit of {exc.max_bytes} bytes. {exc.hint}",
             code="audio_too_large",
         ) from exc
-    except MultiPartException as exc:
-        raise InvalidRequestError(f"Invalid multipart/form-data request: {exc.message}") from exc
+    except (MultiPartException, FormParserError) as exc:
+        msg = getattr(exc, "message", None) or str(exc) or "malformed multipart body"
+        raise InvalidRequestError(f"Invalid multipart/form-data request: {msg}") from exc
+
+
+def _validate_form_utf8(text: str, field_name: str) -> None:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InvalidRequestError(
+            f"Form field '{field_name}' contains invalid Unicode surrogate characters.",
+            code="invalid_unicode",
+        ) from exc
 
 
 def _parse_bool_form(raw: Any, default: bool, field_name: str) -> bool:
@@ -274,17 +318,23 @@ def _parse_string_list_values(raw_values: list[Any], field_name: str, max_items:
     for raw in raw_values:
         if raw is None:
             continue
-        text = str(raw).strip()
+        if not isinstance(raw, str):
+            raise InvalidRequestError(f"Form field '{field_name}' must be a text field, not a file upload.")
+        _validate_form_utf8(raw, field_name)
+        text = raw.strip()
         if not text:
             continue
         if text.startswith("["):
             try:
                 parsed = json.loads(text)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise InvalidRequestError(f"Form field '{field_name}' is not valid JSON.") from exc
             if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
                 raise InvalidRequestError(f"Form field '{field_name}' must be a JSON array of strings.")
-            items.extend(x.strip() for x in parsed if x.strip())
+            for x in parsed:
+                _validate_form_utf8(x, field_name)
+                if x.strip():
+                    items.append(x.strip())
         else:
             items.extend(part.strip() for part in text.split(sep) if part.strip())
     if len(items) > max_items:
@@ -308,15 +358,25 @@ class ParsedTranscriptionForm:
     display_name: str
 
 
-def _parse_form_options(form: FormData, *, default_response_format: str = "json") -> ParsedTranscriptionForm:
-    unknown = sorted({key for key, _ in form.multi_items() if key not in KNOWN_FORM_FIELDS})
+def _parse_form_options(
+    form: FormData,
+    *,
+    default_response_format: str = "json",
+    allow_display_name: bool = False,
+) -> ParsedTranscriptionForm:
+    allowed_fields = KNOWN_FORM_FIELDS if allow_display_name else (KNOWN_FORM_FIELDS - {"display_name"})
+    unknown = sorted({key for key, _ in form.multi_items() if key not in allowed_fields})
     if unknown:
         raise InvalidRequestError(
             f"Unsupported form field(s): {', '.join(unknown)}.",
             code="unsupported_field",
         )
 
-    for single_field in ("language", "diarize", "min_speakers", "max_speakers", "response_format", "display_name"):
+    for key, val in form.multi_items():
+        if key != "file" and not isinstance(val, str):
+            raise InvalidRequestError(f"Form field '{key}' must be a text field, not a file upload.")
+
+    for single_field in ("file", "language", "diarize", "min_speakers", "max_speakers", "response_format", "display_name"):
         vals = form.getlist(single_field)
         if len(vals) > 1:
             raise InvalidRequestError(
@@ -325,7 +385,9 @@ def _parse_form_options(form: FormData, *, default_response_format: str = "json"
             )
 
     raw_lang = form.get("language")
-    language = str(raw_lang).strip() if raw_lang is not None and str(raw_lang).strip() else None
+    if isinstance(raw_lang, str):
+        _validate_form_utf8(raw_lang, "language")
+    language = raw_lang.strip() if isinstance(raw_lang, str) and raw_lang.strip() else None
 
     candidate_languages = _parse_string_list_values(
         form.getlist("candidate_languages"), "candidate_languages", MAX_CANDIDATE_LANGUAGES, sep=","
@@ -336,11 +398,16 @@ def _parse_form_options(form: FormData, *, default_response_format: str = "json"
     diarize = _parse_bool_form(form.get("diarize"), False, "diarize")
     min_speakers = _parse_optional_int(form.get("min_speakers"), "min_speakers")
     max_speakers = _parse_optional_int(form.get("max_speakers"), "max_speakers")
+    if not diarize and (min_speakers is not None or max_speakers is not None):
+        raise InvalidRequestError(
+            "Options 'min_speakers' and 'max_speakers' require 'diarize=true'.",
+            code="incompatible_options",
+        )
     if min_speakers is not None and max_speakers is not None and min_speakers > max_speakers:
         raise InvalidRequestError("min_speakers must be less than or equal to max_speakers.")
 
     raw_fmt = form.get("response_format")
-    fmt = str(raw_fmt).strip().lower() if raw_fmt is not None and str(raw_fmt).strip() else default_response_format
+    fmt = raw_fmt.strip().lower() if isinstance(raw_fmt, str) and raw_fmt.strip() else default_response_format
     if fmt not in VALID_RESPONSE_FORMATS:
         raise InvalidRequestError(
             f"Unsupported response_format {fmt!r}; expected one of: json, verbose_json, text."
@@ -366,7 +433,14 @@ def _parse_form_options(form: FormData, *, default_response_format: str = "json"
 
     word_ts = "word" in granularities
     seg_ts = ("segment" in granularities) or (fmt == "verbose_json")
-    display_name = str(form.get("display_name") or "").strip()[:120]
+    raw_display = form.get("display_name")
+    if isinstance(raw_display, str):
+        _validate_form_utf8(raw_display, "display_name")
+        display_name = raw_display.strip()
+    else:
+        display_name = ""
+    if len(display_name) > 120:
+        raise InvalidRequestError("Form field 'display_name' must be at most 120 characters.")
 
     return ParsedTranscriptionForm(
         language=language,
@@ -517,9 +591,21 @@ class TranscriptionJobManager:
         self._call_logger = call_logger
         self._jobs: dict[str, dict[str, Any]] = {}
         self._runtimes: dict[str, _JobRuntime] = {}
+        self._pending_unlinks: set[Path] = set()
         self._queue: asyncio.Queue[str] | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._stopping: bool = False
+
+    def _unlink_or_defer(self, path: Path) -> None:
+        if _safe_unlink(path):
+            self._pending_unlinks.discard(path)
+        else:
+            self._pending_unlinks.add(path)
+
+    def _retry_pending_unlinks(self) -> None:
+        for path in list(self._pending_unlinks):
+            if _safe_unlink(path):
+                self._pending_unlinks.discard(path)
 
     @property
     def jobs_root(self) -> Path:
@@ -554,16 +640,21 @@ class TranscriptionJobManager:
         """Clean stray sync temp audio and recover persisted jobs on startup."""
         # Sweep leftover sync upload files from an unclean shutdown/crash.
         tmp_root = self.sync_tmp_root
-        if tmp_root.exists():
+        if tmp_root.exists() and not _is_link_or_reparse(tmp_root):
             for tmp_entry in tmp_root.iterdir():
-                if tmp_entry.is_file():
+                if (
+                    not _is_link_or_reparse(tmp_entry)
+                    and tmp_entry.is_file()
+                    and tmp_entry.name.startswith("sync_")
+                    and tmp_entry.name.endswith(".bin")
+                ):
                     _safe_unlink(tmp_entry)
 
         root = self.jobs_root
-        if not root.exists():
+        if not root.exists() or _is_link_or_reparse(root):
             return
         for entry in root.iterdir():
-            if not entry.is_dir():
+            if _is_link_or_reparse(entry) or not entry.is_dir():
                 continue
             if not _SAFE_JOB_ID_RE.fullmatch(entry.name):
                 continue
@@ -606,21 +697,24 @@ class TranscriptionJobManager:
 
     async def stop(self) -> None:
         self._stopping = True
-        tasks_to_stop: list[asyncio.Task[Any]] = []
-        for rt in self._runtimes.values():
-            if rt.active_task is not None and not rt.active_task.done():
-                tasks_to_stop.append(rt.active_task)
-        if self._worker_task is not None and not self._worker_task.done():
-            tasks_to_stop.append(self._worker_task)
-        if tasks_to_stop:
-            await cancel_tasks_bounded(tasks_to_stop, timeout_s=1.0)
+        active_tasks = [
+            rt.active_task
+            for rt in self._runtimes.values()
+            if rt.active_task is not None and not rt.active_task.done()
+        ]
+        if active_tasks:
+            await cancel_tasks_bounded(active_tasks, timeout_s=1.0)
+        worker_task = self._worker_task
+        if worker_task is not None and not worker_task.done():
+            await cancel_tasks_bounded([worker_task], timeout_s=0.5)
         self._worker_task = None
         self._queue = None
 
         # Remove uploaded audio of any queued or interrupted jobs immediately on graceful shutdown.
+        self._retry_pending_unlinks()
         now = _utc_now_iso()
         for job_id, job in list(self._jobs.items()):
-            _safe_unlink(self._audio_file(job_id))
+            self._unlink_or_defer(self._audio_file(job_id))
             if job.get("status") in ("queued", "running"):
                 job["status"] = "failed"
                 job["updated_at"] = now
@@ -709,6 +803,7 @@ class TranscriptionJobManager:
 
     async def cancel_or_delete(self, job_id: str) -> tuple[bool, dict[str, Any] | None]:
         """Cancel a queued/running job (returns (False, job_view)), or delete a terminal job (returns (True, None))."""
+        self._retry_pending_unlinks()
         job = self.get_job(job_id)
         if job["status"] in ("queued", "running"):
             rt = self._runtimes.get(job_id)
@@ -723,7 +818,7 @@ class TranscriptionJobManager:
             job["finished_at"] = now
             job["error"] = {"code": "cancelled", "message": "Job cancelled by caller."}
             self._persist_best_effort(job)
-            _safe_unlink(self._audio_file(job_id))
+            self._unlink_or_defer(self._audio_file(job_id))
             _safe_unlink(self._result_file(job_id))
             return False, self.public_view(job)
 
@@ -757,12 +852,14 @@ class TranscriptionJobManager:
             return json.load(fh)
 
     async def _worker_loop(self) -> None:
-        assert self._queue is not None
+        queue = self._queue
+        assert queue is not None
         while not self._stopping:
-            job_id = await self._queue.get()
+            self._retry_pending_unlinks()
+            job_id = await queue.get()
             try:
                 if self._stopping:
-                    _safe_unlink(self._audio_file(job_id))
+                    self._unlink_or_defer(self._audio_file(job_id))
                     break
                 await self._run_one_job(job_id)
             except asyncio.CancelledError:
@@ -770,7 +867,7 @@ class TranscriptionJobManager:
             except Exception as exc:
                 # Worker loop must never die on an unexpected error in one job.
                 _logger.warning("Unexpected transcription worker failure: %s", type(exc).__name__)
-                _safe_unlink(self._audio_file(job_id))
+                self._unlink_or_defer(self._audio_file(job_id))
                 job = self._jobs.get(job_id)
                 if job is not None and job.get("status") in ("queued", "running"):
                     now = _utc_now_iso()
@@ -780,7 +877,8 @@ class TranscriptionJobManager:
                     job["error"] = {"code": "internal_error", "message": "Unexpected worker failure."}
                     self._persist_best_effort(job)
             finally:
-                self._queue.task_done()
+                self._retry_pending_unlinks()
+                queue.task_done()
 
     async def _run_one_job(self, job_id: str) -> None:
         job = self._jobs.get(job_id)
@@ -840,6 +938,7 @@ class TranscriptionJobManager:
 
             async def _consume() -> None:
                 chunk_iter = engine.transcribe_chunks(req)
+                last_next_task: asyncio.Task[TranscriptionChunk] | None = None
                 try:
                     while True:
                         if rt.cancel_event.is_set() or self._stopping:
@@ -848,6 +947,7 @@ class TranscriptionJobManager:
                         if rem <= 0:
                             raise DeadlineExceededError("transcription_job", deadline_s)
                         next_task = asyncio.create_task(_anext_chunk(chunk_iter))
+                        last_next_task = next_task
                         try:
                             done, _ = await asyncio.wait({next_task}, timeout=rem)
                             if next_task not in done:
@@ -861,7 +961,8 @@ class TranscriptionJobManager:
                             if not next_task.done():
                                 next_task.cancel()
                             try:
-                                await cancel_tasks_bounded([next_task], timeout_s=0.25)
+                                # Give the engine task its full grace within cancel_or_delete/stop's 1.0s bound.
+                                await cancel_tasks_bounded([next_task], timeout_s=0.8)
                             except asyncio.CancelledError:
                                 pass
                             raise
@@ -875,13 +976,16 @@ class TranscriptionJobManager:
                         job["updated_at"] = _utc_now_iso()
                         self._persist_best_effort(job)
                 finally:
-                    await _safe_aclose(chunk_iter)
+                    if last_next_task is None or last_next_task.done():
+                        await _safe_aclose(chunk_iter, timeout_s=0.15)
 
             task = asyncio.create_task(_consume(), name=f"transcription-job-{job_id}")
             rt.active_task = task
             try:
                 await task
             except asyncio.CancelledError:
+                if not task.done():
+                    await cancel_tasks_bounded([task], timeout_s=0.9)
                 if self._stopping:
                     outcome = "cancelled"
                     status_code = 499
@@ -898,6 +1002,19 @@ class TranscriptionJobManager:
                     job["error"] = {"code": "cancelled", "message": "Job cancelled by caller."}
                     if job_id in self._jobs:
                         self._persist_best_effort(job)
+                    return
+                cur = asyncio.current_task()
+                if cur is not None and cur.cancelling() == 0:
+                    # The engine itself raised CancelledError while the worker was not cancelled.
+                    outcome = "error"
+                    status_code = 500
+                    error_code = "engine_error"
+                    now_end = _utc_now_iso()
+                    job["status"] = "failed"
+                    job["updated_at"] = now_end
+                    job["finished_at"] = now_end
+                    job["error"] = {"code": "engine_error", "message": "Transcription cancelled unexpectedly by engine."}
+                    self._persist_best_effort(job)
                     return
                 outcome = "cancelled"
                 status_code = 499
@@ -934,7 +1051,7 @@ class TranscriptionJobManager:
             job["updated_at"] = now_end
             job["finished_at"] = now_end
             job["error"] = None
-            self._persist_best_effort(job)
+            self._persist(job)
         except GatewayError as exc:
             if rt.cancel_event.is_set() or job.get("status") == "cancelled":
                 outcome = "cancelled"
@@ -967,7 +1084,8 @@ class TranscriptionJobManager:
                 self._persist_best_effort(job)
         finally:
             # Uploaded audio is removed on every path: succeeded, failed, cancelled, or shutdown.
-            _safe_unlink(audio_path)
+            self._unlink_or_defer(audio_path)
+            self._retry_pending_unlinks()
             self._call_logger.record(
                 job="transcription_job",
                 engine=engine_label,
@@ -1004,79 +1122,81 @@ async def sync_transcription(request: Request) -> Response:
     tmp_path = settings.resolved_data_dir() / "tmp" / f"sync_{uuid.uuid4().hex}.bin"
     audio_bytes = 0
     try:
-        upload = form.get("file")
-        if upload is None or not hasattr(upload, "read"):
-            raise InvalidRequestError("Multipart field 'file' is required.")
-
-        opts = _parse_form_options(form, default_response_format="json")
-        audio_bytes = await _save_upload_bounded(
-            upload,
-            tmp_path,
-            settings.transcription_sync_max_bytes,
-            hint=_SYNC_JOB_HINT,
-        )
-    finally:
-        await form.close()
-
-    req = TranscriptionRequest(
-        audio_path=str(tmp_path),
-        language=opts.language,
-        candidate_languages=opts.candidate_languages,
-        phrase_list=opts.phrase_list,
-        diarize=opts.diarize,
-        min_speakers=opts.min_speakers,
-        max_speakers=opts.max_speakers,
-        word_timestamps=opts.word_timestamps,
-    )
-
-    async def _run_sync() -> list[TranscriptionChunk]:
-        out_chunks: list[TranscriptionChunk] = []
-        it = engine.transcribe_chunks(req)
         try:
-            async for chunk in it:
-                out_chunks.append(chunk)
-            return out_chunks
-        finally:
-            await _safe_aclose(it)
+            upload = form.get("file")
+            if upload is None or not hasattr(upload, "read"):
+                raise InvalidRequestError("Multipart field 'file' is required.")
 
-    rem = deadline_at - time.monotonic()
-    try:
-        if rem <= 0:
-            raise DeadlineExceededError("transcription", deadline_s, hint=_SYNC_JOB_HINT)
-        chunks = await run_with_deadline(
-            _run_sync(),
-            deadline_s=rem,
-            job="transcription",
-            request=request,
-            deadline_hint=_SYNC_JOB_HINT,
+            opts = _parse_form_options(form, default_response_format="json", allow_display_name=False)
+            audio_bytes = await _save_upload_bounded(
+                upload,
+                tmp_path,
+                settings.transcription_sync_max_bytes,
+                hint=_SYNC_JOB_HINT,
+            )
+        finally:
+            await form.close()
+
+        req = TranscriptionRequest(
+            audio_path=str(tmp_path),
+            language=opts.language,
+            candidate_languages=opts.candidate_languages,
+            phrase_list=opts.phrase_list,
+            diarize=opts.diarize,
+            min_speakers=opts.min_speakers,
+            max_speakers=opts.max_speakers,
+            word_timestamps=opts.word_timestamps,
         )
-    except GatewayError as exc:
-        outcome = "timeout" if exc.status_code == 504 else ("cancelled" if exc.status_code == 499 else "error")
-        call_logger.record(
-            job="transcription",
-            engine=engine.engine_label,
-            duration_ms=(time.monotonic() - t0) * 1000.0,
-            outcome=outcome,
-            status_code=exc.status_code,
-            sizes={"audio_bytes": audio_bytes, "diarize": opts.diarize},
-            error_code=exc.code,
-        )
-        mark_call_logged(request)
-        raise
-    except Exception as exc:
-        call_logger.record(
-            job="transcription",
-            engine=engine.engine_label,
-            duration_ms=(time.monotonic() - t0) * 1000.0,
-            outcome="error",
-            status_code=502,
-            sizes={"audio_bytes": audio_bytes, "diarize": opts.diarize},
-            error_code="engine_error",
-        )
-        mark_call_logged(request)
-        raise UpstreamResponseError(f"Transcription engine failed ({type(exc).__name__}).", code="engine_error") from exc
+
+        async def _run_sync() -> list[TranscriptionChunk]:
+            out_chunks: list[TranscriptionChunk] = []
+            it = engine.transcribe_chunks(req)
+            try:
+                async for chunk in it:
+                    out_chunks.append(chunk)
+                return out_chunks
+            finally:
+                await _safe_aclose(it)
+
+        rem = deadline_at - time.monotonic()
+        try:
+            if rem <= 0:
+                raise DeadlineExceededError("transcription", deadline_s, hint=_SYNC_JOB_HINT)
+            chunks = await run_with_deadline(
+                _run_sync(),
+                deadline_s=rem,
+                job="transcription",
+                request=request,
+                deadline_hint=_SYNC_JOB_HINT,
+                reported_deadline_s=deadline_s,
+            )
+        except GatewayError as exc:
+            outcome = "timeout" if exc.status_code == 504 else ("cancelled" if exc.status_code == 499 else "error")
+            call_logger.record(
+                job="transcription",
+                engine=engine.engine_label,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                outcome=outcome,
+                status_code=exc.status_code,
+                sizes={"audio_bytes": audio_bytes, "diarize": opts.diarize},
+                error_code=exc.code,
+            )
+            mark_call_logged(request)
+            raise
+        except Exception as exc:
+            call_logger.record(
+                job="transcription",
+                engine=engine.engine_label,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                outcome="error",
+                status_code=502,
+                sizes={"audio_bytes": audio_bytes, "diarize": opts.diarize},
+                error_code="engine_error",
+            )
+            mark_call_logged(request)
+            raise UpstreamResponseError(f"Transcription engine failed ({type(exc).__name__}).", code="engine_error") from exc
     finally:
-        # Remove uploaded audio on every path.
+        # Remove uploaded audio on every path, including cancellation while closing the form.
         _safe_unlink(tmp_path)
 
     assembled = _assemble_transcript_dict(chunks, opts)
@@ -1125,7 +1245,7 @@ async def create_transcription_job(request: Request) -> JSONResponse:
         if upload is None or not hasattr(upload, "read"):
             raise InvalidRequestError("Multipart field 'file' is required.")
 
-        opts = _parse_form_options(form, default_response_format="verbose_json")
+        opts = _parse_form_options(form, default_response_format="verbose_json", allow_display_name=True)
         job_view = await manager.submit(upload, opts)
     finally:
         await form.close()

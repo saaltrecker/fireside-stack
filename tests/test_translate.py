@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from gateway.config import Settings
 from gateway.engines.base import LanguageInfo, TranslationOutput, TranslationRequest
 from gateway.engines.fakes import FakeTranslationEngine
+from gateway.routes.translate import verify_translation_output
 from tests.conftest import build_app
 
 
@@ -279,3 +282,95 @@ def test_translate_validation_engine_error_deadline_and_503(tmp_path: Path) -> N
         r_cold = client.post("/v1/translate", json={"q": "hi", "source": "en", "target": "de"})
         assert r_cold.status_code == 503
         assert r_cold.headers["retry-after"] == "8"
+
+
+def test_translate_verification_linear_time_on_many_at_signs() -> None:
+    """verify_translation_output must run in linear time even on adversarial '@' input."""
+    settings = Settings()
+    adversarial = "a" + ("@" * 850)
+
+    t0 = time.perf_counter()
+    # Different output (cheap equality test fails first) AND identical output (prose test runs).
+    res_diff = verify_translation_output(
+        source_text=adversarial,
+        translated_text="translated",
+        source_lang="de",
+        source_confidence=0.95,
+        target_lang="en",
+        settings=settings,
+    )
+    res_same = verify_translation_output(
+        source_text=adversarial,
+        translated_text=adversarial,
+        source_lang="de",
+        source_confidence=0.95,
+        target_lang="en",
+        settings=settings,
+    )
+    elapsed = time.perf_counter() - t0
+    assert res_diff is None
+    assert res_same is None
+    assert elapsed < 0.05, f"Expected linear-time verification (<0.05s), took {elapsed:.3f}s"
+
+
+def test_translate_accepts_unchanged_addresses_codes_paths_and_name_lists(tmp_path: Path) -> None:
+    """Addresses, code lists, scheme-less paths, and name lists returned unchanged must not end in 502."""
+    eng_copy = FakeTranslationEngine(override_fn=lambda req: req.text)
+    app = build_app(tmp_path, engines={"translation": eng_copy})
+
+    with TestClient(app) as client:
+        for legit_unchanged in (
+            "Technische Universität München, Arcisstraße 21, 80333 München",
+            "AB-12-CD-34-EF-56-GH-78-IJ-90",
+            "src/gateway/routes/translate/index.html",
+            "Anna Schmidt, Max Mustermann, Jürgen Müller, Clara Weber",
+        ):
+            r = client.post(
+                "/v1/translate",
+                json={"q": legit_unchanged, "source": "de", "target": "en"},
+            )
+            assert r.status_code == 200, f"Expected 200 for {legit_unchanged!r}, got {r.status_code}: {r.text}"
+            assert r.json()["translatedText"] == legit_unchanged
+
+        # Real copied German prose still fails verification with 502 unchanged_translation.
+        r_prose = client.post(
+            "/v1/translate",
+            json={
+                "q": "Wir brauchen mehr bezahlbaren Wohnraum in der Innenstadt.",
+                "source": "de",
+                "target": "en",
+            },
+        )
+        assert r_prose.status_code == 502
+        assert r_prose.json()["code"] == "unchanged_translation"
+
+
+def test_translate_auto_enforces_language_pairs_and_avoids_same_lang_call(tmp_path: Path) -> None:
+    """source='auto' must enforce LanguageInfo.targets and never forward source_language == target_language."""
+    class _RestrictedPairEngine(FakeTranslationEngine):
+        def supported_languages(self) -> list[LanguageInfo]:
+            return [
+                LanguageInfo(code="de", name="German", targets=["en"]),
+                LanguageInfo(code="en", name="English", targets=["de"]),
+                LanguageInfo(code="fr", name="French", targets=["de"]),  # fr -> en NOT supported
+            ]
+
+    eng = _RestrictedPairEngine()
+    app = build_app(tmp_path, engines={"translation": eng})
+    with TestClient(app) as client:
+        # French detected with source='auto' and target='en' violates LanguageInfo.targets -> 400.
+        r_pair = client.post(
+            "/v1/translate",
+            json={"q": "Bonjour tout le monde, merci beaucoup.", "source": "auto", "target": "en"},
+        )
+        assert r_pair.status_code == 400
+        assert r_pair.json()["code"] == "unsupported_language_pair"
+        assert len(eng.translate_calls) == 0
+
+        # Short English text (<20 chars) with source='auto' and target='en' must not pass source_language='en'.
+        r_short = client.post(
+            "/v1/translate",
+            json={"q": "Hello!", "source": "auto", "target": "en"},
+        )
+        assert r_short.status_code == 200
+        assert all(call.source_language != call.target_language for call in eng.translate_calls)

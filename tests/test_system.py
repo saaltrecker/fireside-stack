@@ -1,9 +1,15 @@
 """Tests for /healthz, /status, /admin/warm, optional bearer auth, re-warm, and call-log guarantees."""
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -138,12 +144,18 @@ def test_background_rewarm_recovers_startup_failure_and_hides_raw_paths(tmp_path
         assert r_503.status_code == 503
         assert r_503.headers["retry-after"] == "1"
         assert "/var/private" not in r_503.text
-        assert "retrying" in r_503.json()["error"]["message"].lower()
+        assert "automatic warm-up retry is active" in r_503.json()["error"]["message"].lower()
 
         # Allow the background re-warm loop to succeed.
         flaky.fail_warm = False
         assert flaky.warm_succeeded_event.wait(timeout=5.0)
-        s = client.get("/status").json()
+        # warm() sets the event right before warm_job flips slot.warmed=True; wait briefly for that transition.
+        s = {}
+        for _ in range(50):
+            s = client.get("/status").json()
+            if s["jobs"]["chat"]["warmed"]:
+                break
+            time.sleep(0.01)
         assert s["jobs"]["chat"]["warmed"] is True
         assert s["jobs"]["chat"]["available"] is True
 
@@ -265,3 +277,115 @@ def test_settings_from_env_smoke_and_validation(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setenv("FS_CHAT_DEADLINE_S", "nan")
     with pytest.raises(ValueError, match="FS_CHAT_DEADLINE_S"):
         Settings.from_env()
+
+
+def test_client_disconnect_during_body_upload_logged_as_cancelled_499(tmp_path: Path) -> None:
+    """Client aborts during JSON, form-urlencoded, and multipart uploads must log cancelled/499, never 500."""
+    app = build_app(tmp_path)
+
+    async def _send_aborted_upload(path: str, content_type: bytes, partial_body: bytes) -> int:
+        sent_first = False
+        status_seen = 0
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal sent_first
+            if not sent_first:
+                sent_first = True
+                return {"type": "http.request", "body": partial_body, "more_body": True}
+            return {"type": "http.disconnect"}
+
+        async def _send(message: dict[str, Any]) -> None:
+            nonlocal status_seen
+            if message["type"] == "http.response.start":
+                status_seen = int(message["status"])
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": [(b"content-type", content_type)],
+            "state": {},
+        }
+        await app(scope, _receive, _send)
+        return status_seen
+
+    async def _run_all() -> list[int]:
+        await app.state.registry.warm_all(timeout_s=2.0)
+        try:
+            s_json = await _send_aborted_upload("/v1/chat/completions", b"application/json", b'{"messages":')
+            s_form = await _send_aborted_upload(
+                "/v1/translate", b"application/x-www-form-urlencoded", b"q=hello&target="
+            )
+            s_mp = await _send_aborted_upload(
+                "/v1/audio/transcriptions",
+                b"multipart/form-data; boundary=abc",
+                b'--abc\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n\r\npartial',
+            )
+            return [s_json, s_form, s_mp]
+        finally:
+            await app.state.registry.close_all()
+
+    statuses = asyncio.run(_run_all())
+    assert statuses == [499, 499, 499]
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(records) == 3
+    for rec in records:
+        assert rec["outcome"] == "cancelled"
+        assert rec["status_code"] == 499
+        assert rec["error_code"] == "client_disconnected"
+
+
+def test_watchdog_prints_traceback_under_default_capture(tmp_path: Path) -> None:
+    """Under pytest's default fd capture, the watchdog must write thread tracebacks to real stderr."""
+    hang_test = tmp_path / "test_hang_probe.py"
+    hang_test.write_text(
+        "import time\n\ndef test_intentional_hang():\n    time.sleep(5)\n",
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parent.parent
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FS_")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["FS_TEST_TIMEOUT_S"] = "1"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:anyio",
+            "-p",
+            "no:asyncio",
+            "-p",
+            "no:cov",
+            "-p",
+            "no:httpx",
+            "-p",
+            "no:faker",
+            "-p",
+            "no:langsmith",
+            "-p",
+            "no:locust",
+            "-p",
+            "tests.conftest",
+            str(hang_test),
+        ],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode != 0
+    assert "Timeout" in proc.stderr, f"Expected watchdog timeout header on stderr, got: {proc.stderr!r}"
+    assert "test_intentional_hang" in proc.stderr, f"Expected hanging test frame on stderr, got: {proc.stderr!r}"

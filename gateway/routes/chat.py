@@ -37,6 +37,7 @@ from gateway.errors import (
 from gateway.logging import CallLogger
 from gateway.runtime import (
     EngineRegistry,
+    _watch_disconnect,
     cancel_tasks_bounded,
     effective_deadline,
     mark_call_logged,
@@ -63,6 +64,7 @@ DROPPED_CLOUD_FIELDS: tuple[str, ...] = (
 )
 
 STREAM_END = object()
+STREAM_DISCONNECTED = object()
 
 
 def strip_reasoning(text: str) -> tuple[str, str]:
@@ -247,25 +249,58 @@ class ReasoningStreamFilter:
         return rem, ""
 
 
-def _check_no_external_refs(node: Any) -> None:
-    """Reject any external/remote JSON Schema ``$ref`` before compiling or validating."""
+_SCHEMA_DATA_KEYWORDS: frozenset[str] = frozenset({"const", "enum", "default", "examples"})
+_SCHEMA_MAP_KEYWORDS: frozenset[str] = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+)
+_SCHEMA_REF_KEYWORDS: tuple[str, ...] = ("$ref", "$dynamicRef", "$recursiveRef")
+
+
+def _inspect_schema_refs(
+    node: Any,
+    *,
+    is_root: bool,
+    local_refs: list[str],
+    has_nested_id: list[bool],
+) -> None:
+    """Reject external JSON Schema references and collect local ``#...`` references."""
     if isinstance(node, dict):
-        ref_val = node.get("$ref")
-        if isinstance(ref_val, str) and not ref_val.startswith("#"):
-            raise InvalidRequestError(
-                f"External JSON schema '$ref' ({ref_val!r}) is not allowed; only local '#...' references are permitted.",
-                code="invalid_json_schema",
-            )
-        for val in node.values():
-            _check_no_external_refs(val)
+        if not is_root and isinstance(node.get("$id"), str):
+            has_nested_id[0] = True
+        for ref_key in _SCHEMA_REF_KEYWORDS:
+            ref_val = node.get(ref_key)
+            if isinstance(ref_val, str):
+                if not ref_val.startswith("#"):
+                    raise InvalidRequestError(
+                        f"External JSON schema '{ref_key}' ({ref_val!r}) is not allowed; only local '#...' references are permitted.",
+                        code="invalid_json_schema",
+                    )
+                if ref_key == "$ref":
+                    local_refs.append(ref_val)
+        for key, val in node.items():
+            if key in _SCHEMA_DATA_KEYWORDS:
+                continue
+            if key in _SCHEMA_MAP_KEYWORDS and isinstance(val, dict):
+                for sub in val.values():
+                    _inspect_schema_refs(sub, is_root=False, local_refs=local_refs, has_nested_id=has_nested_id)
+            else:
+                _inspect_schema_refs(val, is_root=False, local_refs=local_refs, has_nested_id=has_nested_id)
     elif isinstance(node, list):
         for item in node:
-            _check_no_external_refs(item)
+            _inspect_schema_refs(item, is_root=False, local_refs=local_refs, has_nested_id=has_nested_id)
+
+
+def _check_no_external_refs(node: Any) -> list[str]:
+    """Reject any external/remote JSON Schema reference before compiling or validating."""
+    local_refs: list[str] = []
+    has_nested_id = [False]
+    _inspect_schema_refs(node, is_root=True, local_refs=local_refs, has_nested_id=has_nested_id)
+    return [] if has_nested_id[0] else local_refs
 
 
 def compile_offline_schema_validator(schema: dict[str, Any]) -> Any:
     """Compile a ``jsonschema`` validator that never performs remote ``$ref`` retrieval."""
-    _check_no_external_refs(schema)
+    local_refs = _check_no_external_refs(schema)
     try:
         import jsonschema
         import referencing
@@ -280,7 +315,12 @@ def compile_offline_schema_validator(schema: dict[str, Any]) -> Any:
         validator_cls.check_schema(schema)
         # Passing an empty referencing.Registry() replaces jsonschema's default
         # _REMOTE_WARNING_REGISTRY so _fail_to_retrieve is used instead of urlopen().
-        return validator_cls(schema, registry=referencing.Registry())
+        validator = validator_cls(schema, registry=referencing.Registry())
+        resolver = getattr(validator, "_resolver", None)
+        if resolver is not None and local_refs:
+            for ref in local_refs:
+                resolver.lookup(ref)
+        return validator
     except jsonschema.SchemaError as exc:
         raise InvalidRequestError(
             f"Invalid JSON schema in response_format: {exc.message}",
@@ -289,6 +329,11 @@ def compile_offline_schema_validator(schema: dict[str, Any]) -> Any:
     except referencing.exceptions.Unresolvable as exc:
         raise InvalidRequestError(
             f"Unresolvable reference in JSON schema: {exc}",
+            code="invalid_json_schema",
+        ) from exc
+    except Exception as exc:
+        raise InvalidRequestError(
+            f"Invalid JSON schema in response_format: {exc}",
             code="invalid_json_schema",
         ) from exc
 
@@ -624,10 +669,9 @@ def start_stream_pump(
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
-            try:
-                queue.put_nowait((None, exc))
-            except asyncio.QueueFull:
-                pass
+            # Await queue space instead of put_nowait so an exception raised while
+            # the 1-slot queue still holds an unread chunk is never dropped.
+            await queue.put((None, exc))
         finally:
             aclose = getattr(stream_iter, "aclose", None)
             if callable(aclose):
@@ -643,17 +687,74 @@ def start_stream_pump(
 async def next_pumped_chunk(
     queue: asyncio.Queue[tuple[Any, BaseException | None]],
     timeout_s: float,
+    *,
+    pump_task: asyncio.Task[None] | None = None,
+    disconnect_task: asyncio.Task[bool] | None = None,
 ) -> tuple[Any, BaseException | None]:
-    """Pull the next pumped item within ``timeout_s`` using bounded cancellation."""
+    """Pull the next pumped item within ``timeout_s``, also watching pump exit and client disconnect."""
+    if disconnect_task is not None and disconnect_task.done():
+        if not disconnect_task.cancelled() and disconnect_task.exception() is None and bool(disconnect_task.result()):
+            return STREAM_DISCONNECTED, None
+        disconnect_task = None
+
     if timeout_s <= 0:
         raise asyncio.TimeoutError()
+
+    if not queue.empty():
+        return queue.get_nowait()
+
+    if pump_task is not None and pump_task.done():
+        if not queue.empty():
+            return queue.get_nowait()
+        if not pump_task.cancelled():
+            p_exc = pump_task.exception()
+            if p_exc is not None:
+                return None, p_exc
+        return None, RuntimeError("Upstream stream pump ended unexpectedly.")
+
     get_task: asyncio.Task[tuple[Any, BaseException | None]] = asyncio.create_task(queue.get())
+    deadline_at = time.monotonic() + timeout_s
+    watch: set[asyncio.Task[Any]] = {get_task}
+    if pump_task is not None:
+        watch.add(pump_task)
+    if disconnect_task is not None:
+        watch.add(disconnect_task)
+
     try:
-        done, _ = await asyncio.wait({get_task}, timeout=timeout_s)
-        if get_task in done:
-            return get_task.result()
-        await cancel_tasks_bounded([get_task], timeout_s=0.1)
-        raise asyncio.TimeoutError()
+        while True:
+            rem = deadline_at - time.monotonic()
+            if rem <= 0:
+                await cancel_tasks_bounded([get_task], timeout_s=0.1)
+                raise asyncio.TimeoutError()
+            done, _ = await asyncio.wait(watch, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                await cancel_tasks_bounded([get_task], timeout_s=0.1)
+                raise asyncio.TimeoutError()
+
+            if disconnect_task is not None and disconnect_task in done:
+                watch.discard(disconnect_task)
+                disconnected = (
+                    not disconnect_task.cancelled()
+                    and disconnect_task.exception() is None
+                    and bool(disconnect_task.result())
+                )
+                disconnect_task = None
+                if disconnected:
+                    await cancel_tasks_bounded([get_task], timeout_s=0.1)
+                    return STREAM_DISCONNECTED, None
+
+            if get_task in done:
+                return get_task.result()
+
+            if pump_task is not None and pump_task in done:
+                await cancel_tasks_bounded([get_task], timeout_s=0.1)
+                if not queue.empty():
+                    return queue.get_nowait()
+                if not pump_task.cancelled():
+                    p_exc = pump_task.exception()
+                    if p_exc is not None:
+                        return None, p_exc
+                return None, RuntimeError("Upstream stream pump ended unexpectedly.")
     except asyncio.CancelledError:
         get_task.cancel()
         raise
@@ -868,7 +969,8 @@ def _process_stream_chunk(chunk: dict[str, Any], filt: ReasoningStreamFilter) ->
             reas_parts.append(tag_reas)
         if vis:
             delta["content"] = vis
-            has_output = True
+            if vis.strip():
+                has_output = True
         else:
             delta.pop("content", None)
 
@@ -1100,13 +1202,14 @@ async def chat_completions(request: Request) -> Any:
         error_code: str | None = None
         stream_finished = False
         chunk_queue, pump_task = start_stream_pump(stream_iter)
+        disconnect_task: asyncio.Task[bool] | None = asyncio.create_task(_watch_disconnect(request))
 
         try:
             cleaned, has_out = _process_stream_chunk(first_chunk, filt)
             if has_out:
                 saw_visible_or_tool = True
             chunks_sent += 1
-            yield f"data: {json.dumps(cleaned, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps(cleaned, ensure_ascii=True)}\n\n"
 
             while True:
                 rem = deadline_at - time.monotonic()
@@ -1127,7 +1230,12 @@ async def chat_completions(request: Request) -> Any:
                     return
 
                 try:
-                    raw_chunk, pump_exc = await next_pumped_chunk(chunk_queue, rem)
+                    raw_chunk, pump_exc = await next_pumped_chunk(
+                        chunk_queue,
+                        rem,
+                        pump_task=pump_task,
+                        disconnect_task=disconnect_task,
+                    )
                 except asyncio.TimeoutError:
                     outcome = "timeout"
                     status_code = 504
@@ -1144,6 +1252,12 @@ async def chat_completions(request: Request) -> Any:
                     stream_finished = True
                     return
 
+                if raw_chunk is STREAM_DISCONNECTED:
+                    outcome = "cancelled"
+                    status_code = 499
+                    error_code = "client_disconnected"
+                    stream_finished = True
+                    return
                 if pump_exc is not None:
                     raise pump_exc
                 if raw_chunk is STREAM_END:
@@ -1171,14 +1285,15 @@ async def chat_completions(request: Request) -> Any:
                 if has_out:
                     saw_visible_or_tool = True
                 chunks_sent += 1
-                yield f"data: {json.dumps(cleaned, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps(cleaned, ensure_ascii=True)}\n\n"
 
             rem_vis, rem_reas = filt.flush()
             if rem_vis or rem_reas:
                 delta: dict[str, Any] = {}
                 if rem_vis:
                     delta["content"] = rem_vis
-                    saw_visible_or_tool = True
+                    if rem_vis.strip():
+                        saw_visible_or_tool = True
                 if rem_reas:
                     delta["reasoning_content"] = rem_reas
                 flush_chunk = {
@@ -1189,7 +1304,7 @@ async def chat_completions(request: Request) -> Any:
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 }
                 chunks_sent += 1
-                yield f"data: {json.dumps(flush_chunk, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps(flush_chunk, ensure_ascii=True)}\n\n"
 
             if not saw_visible_or_tool:
                 outcome = "error"
@@ -1240,8 +1355,12 @@ async def chat_completions(request: Request) -> Any:
             yield "data: [DONE]\n\n"
             stream_finished = True
         finally:
-            if not pump_task.done():
-                pump_task.cancel()
+            bg_tasks: list[asyncio.Task[Any]] = [pump_task]
+            if disconnect_task is not None:
+                bg_tasks.append(disconnect_task)
+            for t in bg_tasks:
+                if not t.done():
+                    t.cancel()
             call_logger.record(
                 job="chat",
                 engine=engine.engine_label,
@@ -1253,7 +1372,7 @@ async def chat_completions(request: Request) -> Any:
                 error_code=error_code,
             )
             try:
-                await cancel_tasks_bounded([pump_task], timeout_s=0.5)
+                await cancel_tasks_bounded(bg_tasks, timeout_s=0.5)
             except (asyncio.CancelledError, GeneratorExit):
                 pass
 

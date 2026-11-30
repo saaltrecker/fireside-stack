@@ -21,7 +21,7 @@ import logging
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from typing import Any, TypeVar
 
 import anyio
@@ -30,13 +30,26 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from gateway.auth import check_websocket_auth
 from gateway.config import Settings
 from gateway.engines.base import RealtimeSession, RealtimeSessionConfig, RealtimeTranscriptionEngine
+from gateway.errors import EngineNotReadyError
 from gateway.logging import CallLogger
-from gateway.runtime import EngineRegistry, cancel_tasks_bounded
+from gateway.runtime import EngineRegistry, _await_bounded, cancel_tasks_bounded
 
 router = APIRouter()
 _logger = logging.getLogger("fireside.realtime")
 
 T = TypeVar("T")
+
+
+class _WaitTimeoutError(Exception):
+    """Internal sentinel distinguishing a helper wait timeout from an engine TimeoutError."""
+
+
+class _FatalEngineEventError(Exception):
+    """Raised by the sender task after forwarding a non-recoverable engine session.error."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 _MAX_CANDIDATE_LANGUAGES = 10
 _MAX_PHRASE_LIST = 500
@@ -203,16 +216,20 @@ async def realtime_transcription(websocket: WebSocket) -> None:
     t0 = time.monotonic()
 
     if not check_websocket_auth(websocket):
-        await websocket.close(code=1008, reason="unauthorized")
-        call_logger.record(
-            job="realtime_transcription",
-            engine=registry.engine_label("realtime_transcription"),
-            duration_ms=(time.monotonic() - t0) * 1000.0,
-            outcome="unauthorized",
-            status_code=403,
-            ws_close_code=1008,
-            error_code="unauthorized",
-        )
+        try:
+            await websocket.close(code=1008, reason="unauthorized")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            call_logger.record(
+                job="realtime_transcription",
+                engine=registry.engine_label("realtime_transcription"),
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                outcome="unauthorized",
+                status_code=403,
+                ws_close_code=1008,
+                error_code="unauthorized",
+            )
         return
 
     session_id = f"rt_{uuid.uuid4().hex[:12]}"
@@ -234,112 +251,131 @@ async def realtime_transcription(websocket: WebSocket) -> None:
 
     slot = registry.slot("realtime_transcription")
     if slot.engine is None:
-        await websocket.accept()
-        await send_event(
-            "session.error",
-            {
-                "error": {
-                    "code": "engine_not_configured",
-                    "message": "No engine is configured for 'realtime_transcription'.",
-                    "recoverable": False,
-                }
-            },
-        )
-        await send_event(
-            "session.closed",
-            {
-                "reason": "engine_not_configured",
-                "audio_bytes": 0,
-                "audio_ms": 0,
-                "dropped_frames": 0,
-                "dropped_bytes": 0,
-                "dropped_ms": 0,
-            },
-        )
-        await websocket.close(code=1011, reason="engine not configured")
-        call_logger.record(
-            job="realtime_transcription",
-            engine="not configured",
-            duration_ms=(time.monotonic() - t0) * 1000.0,
-            outcome="not_implemented",
-            status_code=501,
-            ws_close_code=1011,
-            error_code="engine_not_configured",
-        )
+        try:
+            await websocket.accept()
+            await send_event(
+                "session.error",
+                {
+                    "error": {
+                        "code": "engine_not_configured",
+                        "message": "No engine is configured for 'realtime_transcription'.",
+                        "recoverable": False,
+                    }
+                },
+            )
+            await send_event(
+                "session.closed",
+                {
+                    "reason": "engine_not_configured",
+                    "audio_bytes": 0,
+                    "audio_ms": 0,
+                    "dropped_frames": 0,
+                    "dropped_bytes": 0,
+                    "dropped_ms": 0,
+                },
+            )
+            await websocket.close(code=1011, reason="engine not configured")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            call_logger.record(
+                job="realtime_transcription",
+                engine="not configured",
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                outcome="not_implemented",
+                status_code=501,
+                ws_close_code=1011,
+                error_code="engine_not_configured",
+            )
         return
 
     engine: RealtimeTranscriptionEngine = slot.engine  # type: ignore[assignment]
     if not slot.warmed:
-        await websocket.accept()
-        await send_event(
-            "session.error",
-            {
-                "error": {
-                    "code": "engine_not_ready",
-                    "message": "Live transcription engine is not warmed up. Call POST /admin/warm or retry shortly.",
-                    "retry_after_s": settings.retry_after_s,
-                    "recoverable": False,
-                }
-            },
-        )
-        await send_event(
-            "session.closed",
-            {
-                "reason": "engine_not_ready",
-                "audio_bytes": 0,
-                "audio_ms": 0,
-                "dropped_frames": 0,
-                "dropped_bytes": 0,
-                "dropped_ms": 0,
-            },
-        )
-        await websocket.close(code=1013, reason="engine not ready")
-        call_logger.record(
-            job="realtime_transcription",
-            engine=engine.engine_label,
-            duration_ms=(time.monotonic() - t0) * 1000.0,
-            outcome="not_ready",
-            status_code=503,
-            ws_close_code=1013,
-            error_code="engine_not_ready",
-        )
+        public_detail = "initial warm-up failed; check /status or server logs" if slot.warm_error else None
+        not_ready_msg = EngineNotReadyError(
+            "realtime_transcription",
+            settings.retry_after_s,
+            detail=public_detail,
+            auto_retry=registry.rewarm_enabled,
+        ).message
+        try:
+            await websocket.accept()
+            await send_event(
+                "session.error",
+                {
+                    "error": {
+                        "code": "engine_not_ready",
+                        "message": not_ready_msg,
+                        "retry_after_s": settings.retry_after_s,
+                        "recoverable": False,
+                    }
+                },
+            )
+            await send_event(
+                "session.closed",
+                {
+                    "reason": "engine_not_ready",
+                    "audio_bytes": 0,
+                    "audio_ms": 0,
+                    "dropped_frames": 0,
+                    "dropped_bytes": 0,
+                    "dropped_ms": 0,
+                },
+            )
+            await websocket.close(code=1013, reason="engine not ready")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            call_logger.record(
+                job="realtime_transcription",
+                engine=engine.engine_label,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                outcome="not_ready",
+                status_code=503,
+                ws_close_code=1013,
+                error_code="engine_not_ready",
+            )
         return
 
     acquired = manager.acquire()
     if not acquired:
-        await websocket.accept()
-        await send_event(
-            "session.error",
-            {
-                "error": {
-                    "code": "max_sessions_exceeded",
-                    "message": f"Maximum parallel live sessions ({settings.realtime_max_sessions}) reached.",
-                    "retry_after_s": settings.retry_after_s,
-                    "recoverable": False,
-                }
-            },
-        )
-        await send_event(
-            "session.closed",
-            {
-                "reason": "capacity_exceeded",
-                "audio_bytes": 0,
-                "audio_ms": 0,
-                "dropped_frames": 0,
-                "dropped_bytes": 0,
-                "dropped_ms": 0,
-            },
-        )
-        await websocket.close(code=1013, reason="max parallel sessions exceeded")
-        call_logger.record(
-            job="realtime_transcription",
-            engine=engine.engine_label,
-            duration_ms=(time.monotonic() - t0) * 1000.0,
-            outcome="rejected",
-            status_code=429,
-            ws_close_code=1013,
-            error_code="max_sessions_exceeded",
-        )
+        try:
+            await websocket.accept()
+            await send_event(
+                "session.error",
+                {
+                    "error": {
+                        "code": "max_sessions_exceeded",
+                        "message": f"Maximum parallel live sessions ({settings.realtime_max_sessions}) reached.",
+                        "retry_after_s": settings.retry_after_s,
+                        "recoverable": False,
+                    }
+                },
+            )
+            await send_event(
+                "session.closed",
+                {
+                    "reason": "capacity_exceeded",
+                    "audio_bytes": 0,
+                    "audio_ms": 0,
+                    "dropped_frames": 0,
+                    "dropped_bytes": 0,
+                    "dropped_ms": 0,
+                },
+            )
+            await websocket.close(code=1013, reason="max parallel sessions exceeded")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            call_logger.record(
+                job="realtime_transcription",
+                engine=engine.engine_label,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                outcome="rejected",
+                status_code=429,
+                ws_close_code=1013,
+                error_code="max_sessions_exceeded",
+            )
         return
 
     session: RealtimeSession | None = None
@@ -347,84 +383,143 @@ async def realtime_transcription(websocket: WebSocket) -> None:
     dropped_frames = 0
     dropped_bytes = 0
     close_reason = "client_disconnect"
-    close_code = 1000
+    close_code: int | None = None
     outcome = "ok"
     http_status = 200
     error_code: str | None = None
     feeder_task: asyncio.Task[None] | None = None
     sender_task: asyncio.Task[None] | None = None
     prefetched: deque[dict[str, Any]] = deque()
-    engine_wait_timeout_s = max(settings.health_probe_timeout_s, 1.0)
+    prefetched_cap = max(settings.realtime_max_queue_frames, 1)
+    client_disconnected = False
+    engine_wait_timeout_s = settings.health_probe_timeout_s
+
+    async def _close_session_bounded(target: RealtimeSession) -> None:
+        try:
+            with anyio.CancelScope(shield=True):
+                await _await_bounded(target.close(), timeout_s=min(2.0, settings.health_probe_timeout_s))
+        except BaseException:
+            pass
 
     async def _await_or_disconnect(
         coro: Awaitable[T],
         *,
         timeout_s: float,
         buffer_messages: bool = True,
+        watch_tasks: Iterable[asyncio.Task[Any]] = (),
     ) -> T:
         """Await an engine/queue operation with a hard timeout while still noticing disconnect."""
+        nonlocal client_disconnected
         if timeout_s <= 0:
             close_fn = getattr(coro, "close", None)
             if callable(close_fn):
                 close_fn()
-            raise asyncio.TimeoutError()
+            raise _WaitTimeoutError()
 
         async def _wrap() -> T:
             return await coro
 
         work_task: asyncio.Task[T] = asyncio.create_task(_wrap())
+        watched = [t for t in watch_tasks if t is not None]
         deadline_at = time.monotonic() + timeout_s
         recv_task: asyncio.Task[dict[str, Any]] | None = None
+        returned_ok = False
         try:
             while True:
+                for bg in watched:
+                    if bg.done():
+                        if not bg.cancelled():
+                            bg_exc = bg.exception()
+                            if bg_exc is not None:
+                                raise bg_exc
+                        raise RuntimeError("Realtime engine session terminated unexpectedly.")
+
                 rem = deadline_at - time.monotonic()
                 if rem <= 0:
-                    await cancel_tasks_bounded([t for t in (work_task, recv_task) if t is not None], timeout_s=0.5)
-                    raise asyncio.TimeoutError()
-                if recv_task is None:
+                    raise _WaitTimeoutError()
+
+                can_recv = (not client_disconnected) and (not buffer_messages or len(prefetched) < prefetched_cap)
+                if can_recv and recv_task is None:
                     recv_task = asyncio.create_task(websocket.receive())
+
+                wait_set: set[asyncio.Task[Any]] = {work_task, *watched}
+                if recv_task is not None:
+                    wait_set.add(recv_task)
+
                 done, _ = await asyncio.wait(
-                    {work_task, recv_task},
+                    wait_set,
                     timeout=rem,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                if work_task in done:
-                    await cancel_tasks_bounded([recv_task], timeout_s=0.1)
-                    return work_task.result()
-                if recv_task in done:
+                if not done:
+                    raise _WaitTimeoutError()
+
+                for bg in watched:
+                    if bg in done and work_task not in done:
+                        if not bg.cancelled():
+                            bg_exc = bg.exception()
+                            if bg_exc is not None:
+                                raise bg_exc
+                        raise RuntimeError("Realtime engine session terminated unexpectedly.")
+
+                # Preserve any message or disconnect received in the same wait as work_task.
+                disconnect_msg: dict[str, Any] | None = None
+                if recv_task is not None and recv_task in done:
                     msg = recv_task.result()
                     recv_task = None
                     if msg.get("type") == "websocket.disconnect":
-                        await cancel_tasks_bounded([work_task], timeout_s=0.5)
-                        raise WebSocketDisconnect(code=int(msg.get("code") or 1000))
-                    if buffer_messages:
+                        client_disconnected = True
+                        disconnect_msg = msg
+                    elif buffer_messages:
                         prefetched.append(msg)
-                    continue
-                await cancel_tasks_bounded([work_task, recv_task], timeout_s=0.5)
-                raise asyncio.TimeoutError()
-        except asyncio.CancelledError:
-            for t in (work_task, recv_task):
-                if t is not None and not t.done():
-                    t.cancel()
-            try:
-                await cancel_tasks_bounded([t for t in (work_task, recv_task) if t is not None], timeout_s=0.25)
-            except asyncio.CancelledError:
-                pass
-            raise
+
+                if work_task in done:
+                    if recv_task is not None:
+                        await cancel_tasks_bounded([recv_task], timeout_s=0.1)
+                        if recv_task.done() and not recv_task.cancelled() and recv_task.exception() is None:
+                            late_msg = recv_task.result()
+                            if late_msg.get("type") == "websocket.disconnect":
+                                client_disconnected = True
+                                disconnect_msg = late_msg
+                            elif buffer_messages:
+                                prefetched.append(late_msg)
+                        recv_task = None
+                    if disconnect_msg is not None:
+                        raise WebSocketDisconnect(code=int(disconnect_msg.get("code") or 1000))
+                    returned_ok = True
+                    return work_task.result()
+
+                if disconnect_msg is not None:
+                    raise WebSocketDisconnect(code=int(disconnect_msg.get("code") or 1000))
+        finally:
+            to_cancel = [t for t in (work_task, recv_task) if t is not None and not t.done()]
+            if to_cancel:
+                await cancel_tasks_bounded(to_cancel, timeout_s=0.5)
+            if not returned_ok and work_task.done() and not work_task.cancelled() and work_task.exception() is None:
+                late_res = work_task.result()
+                if isinstance(late_res, RealtimeSession):
+                    await _close_session_bounded(late_res)
 
     async def _next_message(timeout_s: float | None = None) -> dict[str, Any]:
         if prefetched:
             return prefetched.popleft()
+        if client_disconnected:
+            return {"type": "websocket.disconnect", "code": 1000}
         if timeout_s is None:
             return await websocket.receive()
         if timeout_s <= 0:
-            raise asyncio.TimeoutError()
+            raise _WaitTimeoutError()
         recv_task = asyncio.create_task(websocket.receive())
-        done, _ = await asyncio.wait({recv_task}, timeout=timeout_s)
-        if recv_task in done:
-            return recv_task.result()
-        await cancel_tasks_bounded([recv_task], timeout_s=0.1)
-        raise asyncio.TimeoutError()
+        try:
+            done, _ = await asyncio.wait({recv_task}, timeout=timeout_s)
+            if recv_task in done:
+                return recv_task.result()
+            await cancel_tasks_bounded([recv_task], timeout_s=0.1)
+            raise _WaitTimeoutError()
+        except asyncio.CancelledError:
+            if not recv_task.done():
+                recv_task.cancel()
+            raise
 
     try:
         await websocket.accept()
@@ -436,7 +531,7 @@ async def realtime_transcription(websocket: WebSocket) -> None:
             rem_init = init_deadline - time.monotonic()
             try:
                 msg = await _next_message(timeout_s=rem_init)
-            except asyncio.TimeoutError:
+            except (_WaitTimeoutError, asyncio.TimeoutError):
                 outcome = "timeout"
                 http_status = 504
                 close_reason = "init_timeout"
@@ -468,9 +563,11 @@ async def realtime_transcription(websocket: WebSocket) -> None:
 
             mtype = msg.get("type")
             if mtype == "websocket.disconnect":
+                client_disconnected = True
                 outcome = "cancelled"
                 http_status = 499
                 close_reason = "client_disconnect"
+                close_code = None
                 error_code = "client_disconnected"
                 return
             if msg.get("bytes") is not None:
@@ -489,16 +586,24 @@ async def realtime_transcription(websocket: WebSocket) -> None:
             if text_data is None:
                 continue
             try:
+                text_data.encode("utf-8")
                 parsed = json.loads(text_data)
-            except ValueError:
+            except (ValueError, RecursionError, UnicodeEncodeError):
                 await send_event(
                     "session.error",
                     {"error": {"code": "invalid_json", "message": "Control message must be valid JSON.", "recoverable": True}},
                 )
                 continue
-            if not isinstance(parsed, dict) or parsed.get("type") != "session.update":
-                if isinstance(parsed, dict) and parsed.get("type") == "session.stop":
+            if not isinstance(parsed, dict):
+                await send_event(
+                    "session.error",
+                    {"error": {"code": "invalid_message", "message": "Control message must be a JSON object.", "recoverable": True}},
+                )
+                continue
+            if parsed.get("type") != "session.update":
+                if parsed.get("type") == "session.stop":
                     close_reason = "client_stop"
+                    close_code = 1000
                     await send_event(
                         "session.closed",
                         {
@@ -583,11 +688,11 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                     if pending_gap_bytes > 0:
                         gap = pending_gap_bytes
                         pending_gap_bytes = 0
-                        await asyncio.wait_for(session.skip_audio(gap), timeout=engine_wait_timeout_s)
+                        await _await_bounded(session.skip_audio(gap), timeout_s=engine_wait_timeout_s)
                     if item is None:
-                        await asyncio.wait_for(session.finish(), timeout=settings.realtime_stop_flush_timeout_s)
+                        await session.finish()
                         return
-                    await session.push_audio(item)
+                    await _await_bounded(session.push_audio(item), timeout_s=engine_wait_timeout_s)
                 finally:
                     audio_queue.task_done()
 
@@ -616,6 +721,10 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                             continue
                         payload["utterance_ids"] = known_uids
                 await send_event(evt.type, payload)
+                if evt.type == "session.error":
+                    err_obj = payload.get("error")
+                    if isinstance(err_obj, dict) and err_obj.get("recoverable") is False:
+                        raise _FatalEngineEventError(str(err_obj.get("code") or "engine_error"))
 
         feeder_task = asyncio.create_task(_feeder(), name=f"rt-feeder-{session_id}")
         sender_task = asyncio.create_task(_sender(), name=f"rt-sender-{session_id}")
@@ -630,29 +739,40 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                             raise bg_exc
                 raise RuntimeError("Realtime engine session terminated unexpectedly.")
 
+            from_prefetched = False
             if prefetched:
                 msg = prefetched.popleft()
+                from_prefetched = True
+            elif client_disconnected:
+                msg = {"type": "websocket.disconnect", "code": 1000}
             else:
                 recv_task = asyncio.create_task(websocket.receive())
-                done, _ = await asyncio.wait(
-                    {recv_task, feeder_task, sender_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if recv_task not in done:
-                    await cancel_tasks_bounded([recv_task], timeout_s=0.1)
-                    for bg_task in (feeder_task, sender_task):
-                        if bg_task.done() and not bg_task.cancelled():
-                            bg_exc = bg_task.exception()
-                            if bg_exc is not None:
-                                raise bg_exc
-                    raise RuntimeError("Realtime engine session terminated unexpectedly.")
-                msg = recv_task.result()
+                try:
+                    done, _ = await asyncio.wait(
+                        {recv_task, feeder_task, sender_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if recv_task not in done:
+                        await cancel_tasks_bounded([recv_task], timeout_s=0.1)
+                        for bg_task in (feeder_task, sender_task):
+                            if bg_task.done() and not bg_task.cancelled():
+                                bg_exc = bg_task.exception()
+                                if bg_exc is not None:
+                                    raise bg_exc
+                        raise RuntimeError("Realtime engine session terminated unexpectedly.")
+                    msg = recv_task.result()
+                except asyncio.CancelledError:
+                    if not recv_task.done():
+                        recv_task.cancel()
+                    raise
 
             mtype = msg.get("type")
             if mtype == "websocket.disconnect":
+                client_disconnected = True
                 outcome = "cancelled"
                 http_status = 499
                 close_reason = "client_disconnect"
+                close_code = None
                 error_code = "client_disconnected"
                 return
 
@@ -660,6 +780,26 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                 frame: bytes = msg["bytes"]
                 if not frame:
                     continue
+                if not seen_first_audio:
+                    container = _detect_container_magic(frame)
+                    if container is not None:
+                        outcome = "rejected"
+                        http_status = 400
+                        close_reason = "invalid_audio_format"
+                        close_code = 1003
+                        error_code = "invalid_audio_format"
+                        await send_event(
+                            "session.error",
+                            {
+                                "error": {
+                                    "code": "invalid_audio_format",
+                                    "message": f"Container format {container} is not accepted; send headerless 16 kHz mono 16-bit PCM.",
+                                    "recoverable": False,
+                                }
+                            },
+                        )
+                        await cancel_tasks_bounded([feeder_task, sender_task], timeout_s=0.5)
+                        break
                 if len(frame) > settings.realtime_max_frame_bytes:
                     await send_event(
                         "session.error",
@@ -684,27 +824,7 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                         },
                     )
                     continue
-                if not seen_first_audio:
-                    container = _detect_container_magic(frame)
-                    if container is not None:
-                        outcome = "rejected"
-                        http_status = 400
-                        close_reason = "invalid_audio_format"
-                        close_code = 1003
-                        error_code = "invalid_audio_format"
-                        await send_event(
-                            "session.error",
-                            {
-                                "error": {
-                                    "code": "invalid_audio_format",
-                                    "message": f"Container format {container} is not accepted; send headerless 16 kHz mono 16-bit PCM.",
-                                    "recoverable": False,
-                                }
-                            },
-                        )
-                        await cancel_tasks_bounded([feeder_task, sender_task], timeout_s=0.5)
-                        break
-                    seen_first_audio = True
+                seen_first_audio = True
 
                 if audio_queue.full():
                     if settings.realtime_backpressure_policy == "close":
@@ -765,14 +885,18 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                 else:
                     audio_queue.put_nowait(frame)
                     audio_bytes += len(frame)
+                if from_prefetched:
+                    # Yield so the feeder task can drain queued frames instead of filling the queue synchronously.
+                    await asyncio.sleep(0)
                 continue
 
             text_data = msg.get("text")
             if text_data is None:
                 continue
             try:
+                text_data.encode("utf-8")
                 parsed = json.loads(text_data)
-            except ValueError:
+            except (ValueError, RecursionError, UnicodeEncodeError):
                 await send_event(
                     "session.error",
                     {"error": {"code": "invalid_json", "message": "Control message must be valid JSON.", "recoverable": True}},
@@ -800,8 +924,9 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                         audio_queue.join(),
                         timeout_s=settings.realtime_stop_flush_timeout_s,
                         buffer_messages=True,
+                        watch_tasks=(feeder_task, sender_task),
                     )
-                except asyncio.TimeoutError:
+                except _WaitTimeoutError:
                     await send_event(
                         "session.error",
                         {
@@ -845,13 +970,14 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                         audio_queue.put(None),
                         timeout_s=flush_deadline - time.monotonic(),
                         buffer_messages=False,
+                        watch_tasks=(feeder_task, sender_task),
                     )
                     await _await_or_disconnect(
                         asyncio.gather(feeder_task, sender_task),
                         timeout_s=flush_deadline - time.monotonic(),
                         buffer_messages=False,
                     )
-                except asyncio.TimeoutError:
+                except _WaitTimeoutError:
                     outcome = "timeout"
                     http_status = 504
                     close_reason = "stop_flush_timeout"
@@ -893,18 +1019,49 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                 "dropped_ms": dropped_bytes // 32,
             },
         )
-        await websocket.close(code=close_code)
+        await websocket.close(code=close_code if close_code is not None else 1000)
     except WebSocketDisconnect:
         outcome = "cancelled"
         http_status = 499
         close_reason = "client_disconnect"
+        close_code = None
         error_code = "client_disconnected"
-    except asyncio.TimeoutError:
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        http_status = 499
+        close_reason = "server_shutdown"
+        close_code = None
+        error_code = "cancelled"
+        raise
+    except _FatalEngineEventError as exc:
+        outcome = "error"
+        http_status = 500
+        close_reason = "engine_error"
+        close_code = 1011
+        error_code = exc.code
+        await cancel_tasks_bounded([t for t in (feeder_task, sender_task) if t is not None], timeout_s=0.5)
+        try:
+            await send_event(
+                "session.closed",
+                {
+                    "reason": close_reason,
+                    "audio_bytes": audio_bytes,
+                    "audio_ms": audio_bytes // 32,
+                    "dropped_frames": dropped_frames,
+                    "dropped_bytes": dropped_bytes,
+                    "dropped_ms": dropped_bytes // 32,
+                },
+            )
+            await websocket.close(code=close_code, reason="engine error")
+        except Exception:
+            pass
+    except (_WaitTimeoutError, asyncio.TimeoutError):
         outcome = "timeout"
         http_status = 504
         close_reason = "engine_timeout"
         close_code = 1011
         error_code = "engine_timeout"
+        await cancel_tasks_bounded([t for t in (feeder_task, sender_task) if t is not None], timeout_s=0.5)
         try:
             await send_event(
                 "session.error",
@@ -937,6 +1094,7 @@ async def realtime_transcription(websocket: WebSocket) -> None:
         close_code = 1011
         error_code = "engine_error"
         _logger.warning("Realtime transcription session failed: %s", type(exc).__name__)
+        await cancel_tasks_bounded([t for t in (feeder_task, sender_task) if t is not None], timeout_s=0.5)
         try:
             await send_event(
                 "session.error",
@@ -993,8 +1151,4 @@ async def realtime_transcription(websocket: WebSocket) -> None:
             except asyncio.CancelledError:
                 pass
         if session is not None:
-            try:
-                with anyio.CancelScope(shield=True):
-                    await asyncio.wait_for(session.close(), timeout=min(2.0, settings.health_probe_timeout_s))
-            except BaseException:
-                pass
+            await _close_session_bounded(session)
