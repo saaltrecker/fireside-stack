@@ -34,11 +34,43 @@ def verify_bearer_header(authorization: str | None, expected_token: str) -> bool
     return hmac.compare_digest(provided_bytes, expected_bytes)
 
 
+def verify_api_key_header(api_key: str | None, expected_token: str) -> bool:
+    """Return True if auth is disabled or an ``x-api-key`` header matches the configured token."""
+    if not expected_token:
+        return True
+    if not api_key:
+        return False
+    provided = api_key.strip()
+    if not provided:
+        return False
+    try:
+        provided_bytes = provided.encode("latin-1")
+        expected_bytes = expected_token.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(provided_bytes, expected_bytes)
+
+
 async def require_auth(request: Request) -> None:
     """FastAPI dependency enforcing bearer auth when ``settings.api_key`` is non-empty."""
     expected: str = request.app.state.settings.api_key
     if not verify_bearer_header(request.headers.get("authorization"), expected):
         raise UnauthorizedError(style=error_style_for_path(request.url.path))
+
+
+async def require_anthropic_auth(request: Request) -> None:
+    """Enforce auth for Anthropic-shaped routes, accepting ``x-api-key`` or bearer auth."""
+    expected: str = request.app.state.settings.api_key
+    if not expected:
+        return
+    if verify_api_key_header(request.headers.get("x-api-key"), expected):
+        return
+    if verify_bearer_header(request.headers.get("authorization"), expected):
+        return
+    raise UnauthorizedError(
+        "Invalid or missing API key (expected x-api-key or Authorization: Bearer).",
+        style=error_style_for_path(request.url.path),
+    )
 
 
 def check_websocket_auth(websocket: WebSocket) -> bool:

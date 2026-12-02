@@ -31,7 +31,18 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from gateway.config import ALL_JOBS, Settings
 from gateway.errors import GatewayError, error_style_for_path
 from gateway.logging import CallLogger
-from gateway.routes import chat, embeddings, images, pii, realtime, responses, system, transcriptions, translate
+from gateway.routes import (
+    anthropic,
+    chat,
+    embeddings,
+    images,
+    pii,
+    realtime,
+    responses,
+    system,
+    transcriptions,
+    translate,
+)
 from gateway.routes.embeddings import TiktokenDecoder, TokenDecoder
 from gateway.routes.realtime import RealtimeSessionManager
 from gateway.routes.transcriptions import TranscriptionJobManager
@@ -45,6 +56,8 @@ def _job_for_path(path: str) -> str:
         return "chat"
     if path.startswith("/v1/responses"):
         return "responses"
+    if path.startswith("/v1/messages"):
+        return "anthropic_messages"
     if path.startswith("/v1/embeddings"):
         return "embeddings"
     if path.startswith("/v1/audio/transcription-jobs"):
@@ -85,7 +98,7 @@ def _outcome_for_status(status_code: int) -> str:
 def _engine_label_for_job(registry: EngineRegistry, job: str) -> str:
     if job in ALL_JOBS:
         return registry.engine_label(job)
-    if job == "responses":
+    if job in ("responses", "anthropic_messages"):
         return registry.engine_label("chat")
     if job == "transcription_job":
         return registry.engine_label("transcription")
@@ -144,8 +157,11 @@ class _CallLogMiddleware:
 
 
 def _format_error_payload(path: str, *, message: str, error_type: str, code: str) -> dict[str, Any]:
-    if error_style_for_path(path) == "flat":
+    style = error_style_for_path(path)
+    if style == "flat":
         return {"error": message, "code": code}
+    if style == "anthropic":
+        return {"type": "error", "error": {"type": error_type, "message": message}}
     return {"error": {"message": message, "type": error_type, "code": code}}
 
 
@@ -273,6 +289,7 @@ def create_app(
     application.include_router(system.admin_router)
     application.include_router(chat.router)
     application.include_router(responses.router)
+    application.include_router(anthropic.router)
     application.include_router(embeddings.router)
     application.include_router(transcriptions.router)
     application.include_router(realtime.router)

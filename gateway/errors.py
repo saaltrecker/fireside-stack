@@ -12,8 +12,10 @@ from fastapi.responses import JSONResponse
 
 
 def error_style_for_path(path: str) -> str:
-    """Return ``'flat'`` for Presidio and LibreTranslate routes, ``'openai'`` elsewhere."""
-    if path.startswith(("/v1/pii", "/v1/translate", "/v1/detect", "/v1/languages")):
+    """Return error envelope style: ``'anthropic'`` for Messages, ``'flat'`` for Presidio/LibreTranslate/Ollama, ``'openai'`` elsewhere."""
+    if path.startswith("/v1/messages"):
+        return "anthropic"
+    if path.startswith(("/v1/pii", "/v1/translate", "/v1/detect", "/v1/languages", "/api/")):
         return "flat"
     return "openai"
 
@@ -45,6 +47,13 @@ class GatewayError(Exception):
         if self.style == "flat":
             body: dict[str, Any] = {"error": self.message, "code": self.code}
             body.update(self.extra)
+        elif self.style == "anthropic":
+            err_a: dict[str, Any] = {
+                "type": self.error_type,
+                "message": self.message,
+            }
+            err_a.update(self.extra)
+            body = {"type": "error", "error": err_a}
         else:
             err: dict[str, Any] = {
                 "message": self.message,
