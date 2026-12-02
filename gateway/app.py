@@ -36,6 +36,7 @@ from gateway.routes import (
     chat,
     embeddings,
     images,
+    ollama,
     pii,
     realtime,
     responses,
@@ -58,6 +59,8 @@ def _job_for_path(path: str) -> str:
         return "responses"
     if path.startswith("/v1/messages"):
         return "anthropic_messages"
+    if path.startswith(("/api/chat", "/api/tags")):
+        return "ollama"
     if path.startswith("/v1/embeddings"):
         return "embeddings"
     if path.startswith("/v1/audio/transcription-jobs"):
@@ -98,7 +101,7 @@ def _outcome_for_status(status_code: int) -> str:
 def _engine_label_for_job(registry: EngineRegistry, job: str) -> str:
     if job in ALL_JOBS:
         return registry.engine_label(job)
-    if job in ("responses", "anthropic_messages"):
+    if job in ("responses", "anthropic_messages", "ollama"):
         return registry.engine_label("chat")
     if job == "transcription_job":
         return registry.engine_label("transcription")
@@ -290,6 +293,7 @@ def create_app(
     application.include_router(chat.router)
     application.include_router(responses.router)
     application.include_router(anthropic.router)
+    application.include_router(ollama.router)
     application.include_router(embeddings.router)
     application.include_router(transcriptions.router)
     application.include_router(realtime.router)
