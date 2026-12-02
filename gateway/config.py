@@ -5,6 +5,7 @@ No absolute user paths, host descriptions, or external credentials are hard-code
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
@@ -69,6 +70,56 @@ def _env_str(name: str, default: str) -> str:
     return raw.strip()
 
 
+def _is_valid_model_token(val: str) -> bool:
+    return len(val) <= 256 and all(0x20 <= ord(ch) <= 0x7E for ch in val)
+
+
+def _parse_model_aliases(raw: str) -> dict[str, str]:
+    """Parse ``FS_LLM_MODEL_ALIASES`` from a JSON object or comma-separated ``alias=target`` pairs.
+
+    An empty target or ``*`` routes the alias to the gateway's default local model
+    (``FS_LLM_MODEL`` or the first non-embedding upstream model).
+    """
+    text = raw.strip()
+    if not text:
+        return {}
+    aliases: dict[str, str] = {}
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid JSON for FS_LLM_MODEL_ALIASES: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("FS_LLM_MODEL_ALIASES JSON value must be an object mapping alias -> target.")
+        for k, v in parsed.items():
+            if not isinstance(k, str):
+                raise ValueError("FS_LLM_MODEL_ALIASES keys must be strings.")
+            if v is None:
+                v_str = ""
+            elif isinstance(v, str):
+                v_str = v.strip()
+            else:
+                raise ValueError(f"FS_LLM_MODEL_ALIASES target for {k!r} must be a string or null.")
+            key = k.strip()
+            if not key:
+                raise ValueError("FS_LLM_MODEL_ALIASES keys must not be empty.")
+            aliases[key] = v_str
+        return aliases
+
+    for part in text.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"Invalid FS_LLM_MODEL_ALIASES entry {item!r}; expected 'alias=target'.")
+        k, v = item.split("=", 1)
+        key = k.strip()
+        if not key:
+            raise ValueError(f"Invalid FS_LLM_MODEL_ALIASES entry {item!r}; alias name is empty.")
+        aliases[key] = v.strip()
+    return aliases
+
+
 class Settings(BaseModel):
     """Runtime configuration loaded from ``FS_*`` environment variables."""
 
@@ -88,6 +139,9 @@ class Settings(BaseModel):
     llm_model: str = ""
     llm_api_key: str = ""
     llm_forward_reasoning_effort: bool = True
+    # Optional map from client-requested model names (e.g. "gpt-4o", "claude-opus-4-8")
+    # to local upstream model IDs ("" or "*" selects the gateway's default local model).
+    llm_model_aliases: dict[str, str] = Field(default_factory=dict)
 
     # Authentication (off by default: suitable for a trusted local network / localhost only).
     api_key: str = ""
@@ -155,6 +209,18 @@ class Settings(BaseModel):
             raise ValueError("embed_max_total_chars must be >= embed_max_item_chars")
         if self.translate_max_total_chars < self.translate_max_item_chars:
             raise ValueError("translate_max_total_chars must be >= translate_max_item_chars")
+        cleaned_aliases: dict[str, str] = {}
+        for raw_alias, raw_target in self.llm_model_aliases.items():
+            alias = raw_alias.strip()
+            target = raw_target.strip()
+            if not alias or not _is_valid_model_token(alias):
+                raise ValueError(f"Invalid model alias key {raw_alias!r}: must be non-empty printable ASCII (<= 256 chars).")
+            if target and not _is_valid_model_token(target):
+                raise ValueError(
+                    f"Invalid model alias target {raw_target!r} for {alias!r}: must be printable ASCII (<= 256 chars)."
+                )
+            cleaned_aliases[alias] = target
+        self.llm_model_aliases = cleaned_aliases
         return self
 
     def resolved_data_dir(self) -> Path:
@@ -189,6 +255,7 @@ class Settings(BaseModel):
             llm_model=_env_str("FS_LLM_MODEL", ""),
             llm_api_key=_env_str("FS_LLM_API_KEY", ""),
             llm_forward_reasoning_effort=_env_bool("FS_LLM_FORWARD_REASONING_EFFORT", True),
+            llm_model_aliases=_parse_model_aliases(_env_str("FS_LLM_MODEL_ALIASES", "")),
             api_key=_env_str("FS_API_KEY", ""),
             warm_on_startup=_env_bool("FS_WARM_ON_STARTUP", True),
             warmup_timeout_s=_env_float("FS_WARMUP_TIMEOUT_S", 60.0),

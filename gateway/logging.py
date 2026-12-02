@@ -56,6 +56,8 @@ class CallLogger:
         status_code: int,
         sizes: dict[str, Any] | None = None,
         model: str | None = None,
+        requested_model: str | None = None,
+        aliased: bool = False,
         error_code: str | None = None,
         ws_close_code: int | None = None,
     ) -> None:
@@ -70,6 +72,12 @@ class CallLogger:
         }
         if model:
             entry["model"] = str(model)
+        # Record the requested model whenever a request was aliased or fell back to another model,
+        # so call logs show what a client platform asked for alongside the local model that served it.
+        req_str = str(requested_model).strip() if requested_model else ""
+        if req_str and (aliased or (model and req_str != str(model))):
+            entry["requested_model"] = req_str
+            entry["aliased"] = True
         if error_code:
             entry["error_code"] = str(error_code)
         if ws_close_code is not None:

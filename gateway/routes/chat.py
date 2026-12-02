@@ -773,6 +773,31 @@ async def _safe_aclose(stream_iter: Any) -> None:
             pass
 
 
+async def resolve_chat_model(
+    engine: ChatEngine,
+    settings: Settings,
+    requested_model: str,
+    *,
+    timeout_s: float,
+) -> tuple[str, bool]:
+    """Resolve a client model name through configured aliases and the chat engine.
+
+    Returns ``(resolved_model, aliased)``, where ``aliased`` is True whenever
+    ``requested_model`` matched ``settings.llm_model_aliases`` or resolved to
+    a different local model id.
+    """
+    if requested_model and requested_model in settings.llm_model_aliases:
+        target = settings.llm_model_aliases[requested_model]
+        if target and target != "*":
+            resolved = await engine.resolve_alias_target(target, timeout_s=timeout_s)
+        else:
+            resolved = await engine.resolve_model("", timeout_s=timeout_s)
+        return resolved, True
+    resolved = await engine.resolve_model(requested_model, timeout_s=timeout_s)
+    aliased = bool(requested_model) and resolved != requested_model
+    return resolved, aliased
+
+
 async def execute_chat_completion(
     *,
     engine: ChatEngine,
@@ -780,6 +805,7 @@ async def execute_chat_completion(
     settings: Settings,
     deadline_s: float,
     request: Request | None,
+    resolution_out: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str], int]:
     """Run a non-streaming chat completion with adaptation, reasoning cleanup, and validation retries."""
     validated = _validate_request_body(body)
@@ -792,12 +818,18 @@ async def execute_chat_completion(
         return rem
 
     requested_model = validate_model_name(validated.get("model"))
-    resolved_model = await run_with_deadline(
-        engine.resolve_model(requested_model, timeout_s=_remaining()),
+    if resolution_out is not None:
+        resolution_out["requested_model"] = requested_model
+        resolution_out["aliased"] = bool(requested_model and requested_model in settings.llm_model_aliases)
+    resolved_model, aliased = await run_with_deadline(
+        resolve_chat_model(engine, settings, requested_model, timeout_s=_remaining()),
         deadline_s=_remaining(),
         job="chat",
         request=request,
     )
+    if resolution_out is not None:
+        resolution_out["resolved_model"] = resolved_model
+        resolution_out["aliased"] = aliased
     adapted, adaptations = adapt_chat_payload(validated, settings, resolved_model)
     adapted["stream"] = False
 
@@ -1022,22 +1054,24 @@ async def list_models(request: Request) -> JSONResponse:
         mark_call_logged(request)
         raise UpstreamResponseError(f"Chat engine failed ({type(exc).__name__}).", code="engine_error") from exc
 
-    resp = JSONResponse(
-        {
-            "object": "list",
-            "data": [
-                {"id": m.id, "object": "model", "created": m.created, "owned_by": m.owned_by}
-                for m in models
-            ],
-        }
-    )
+    data = [
+        {"id": m.id, "object": "model", "created": m.created, "owned_by": m.owned_by}
+        for m in models
+    ]
+    seen_ids = {m.id for m in models}
+    for alias_id in settings.llm_model_aliases:
+        if alias_id not in seen_ids:
+            data.append({"id": alias_id, "object": "model", "created": 0, "owned_by": "alias"})
+            seen_ids.add(alias_id)
+
+    resp = JSONResponse({"object": "list", "data": data})
     call_logger.record(
         job="chat",
         engine=engine.engine_label,
         duration_ms=(time.monotonic() - t0) * 1000.0,
         outcome="ok",
         status_code=200,
-        sizes={"models": len(models)},
+        sizes={"models": len(data)},
     )
     mark_call_logged(request)
     return resp
@@ -1058,8 +1092,14 @@ async def chat_completions(request: Request) -> Any:
     is_stream = bool(validated.get("stream", False))
     input_chars = sum(len(str(m.get("content", ""))) for m in validated["messages"])
     tool_count = len(validated.get("tools") or [])
+    requested_model = validate_model_name(validated.get("model"))
 
     if not is_stream:
+        resolution: dict[str, Any] = {
+            "requested_model": requested_model,
+            "resolved_model": "",
+            "aliased": bool(requested_model and requested_model in settings.llm_model_aliases),
+        }
         try:
             result, adaptations, retries = await execute_chat_completion(
                 engine=engine,
@@ -1067,12 +1107,16 @@ async def chat_completions(request: Request) -> Any:
                 settings=settings,
                 deadline_s=deadline_s,
                 request=request,
+                resolution_out=resolution,
             )
         except GatewayError as exc:
             outcome = "timeout" if exc.status_code == 504 else ("cancelled" if exc.status_code == 499 else "error")
             call_logger.record(
                 job="chat",
                 engine=engine.engine_label,
+                model=str(resolution.get("resolved_model") or "") or None,
+                requested_model=requested_model or None,
+                aliased=bool(resolution.get("aliased")),
                 duration_ms=(time.monotonic() - t0) * 1000.0,
                 outcome=outcome,
                 status_code=exc.status_code,
@@ -1085,6 +1129,9 @@ async def chat_completions(request: Request) -> Any:
             call_logger.record(
                 job="chat",
                 engine=engine.engine_label,
+                model=str(resolution.get("resolved_model") or "") or None,
+                requested_model=requested_model or None,
+                aliased=bool(resolution.get("aliased")),
                 duration_ms=(time.monotonic() - t0) * 1000.0,
                 outcome="error",
                 status_code=502,
@@ -1103,7 +1150,9 @@ async def chat_completions(request: Request) -> Any:
         call_logger.record(
             job="chat",
             engine=engine.engine_label,
-            model=str(result.get("model") or ""),
+            model=str(result.get("model") or resolution.get("resolved_model") or ""),
+            requested_model=requested_model or None,
+            aliased=bool(resolution.get("aliased")),
             duration_ms=(time.monotonic() - t0) * 1000.0,
             outcome="ok",
             status_code=200,
@@ -1128,10 +1177,11 @@ async def chat_completions(request: Request) -> Any:
             raise DeadlineExceededError("chat", deadline_s)
         return rem
 
+    resolved_model = ""
+    aliased = bool(requested_model and requested_model in settings.llm_model_aliases)
     try:
-        requested_model = validate_model_name(validated.get("model"))
-        resolved_model = await run_with_deadline(
-            engine.resolve_model(requested_model, timeout_s=_remaining()),
+        resolved_model, aliased = await run_with_deadline(
+            resolve_chat_model(engine, settings, requested_model, timeout_s=_remaining()),
             deadline_s=_remaining(),
             job="chat",
             request=request,
@@ -1168,6 +1218,9 @@ async def chat_completions(request: Request) -> Any:
         call_logger.record(
             job="chat",
             engine=engine.engine_label,
+            model=resolved_model or None,
+            requested_model=requested_model or None,
+            aliased=aliased,
             duration_ms=(time.monotonic() - t0) * 1000.0,
             outcome=outcome,
             status_code=exc.status_code,
@@ -1180,6 +1233,9 @@ async def chat_completions(request: Request) -> Any:
         call_logger.record(
             job="chat",
             engine=engine.engine_label,
+            model=resolved_model or None,
+            requested_model=requested_model or None,
+            aliased=aliased,
             duration_ms=(time.monotonic() - t0) * 1000.0,
             outcome="error",
             status_code=502,
@@ -1365,6 +1421,8 @@ async def chat_completions(request: Request) -> Any:
                 job="chat",
                 engine=engine.engine_label,
                 model=resolved_model,
+                requested_model=requested_model or None,
+                aliased=aliased,
                 duration_ms=(time.monotonic() - t0) * 1000.0,
                 outcome=outcome,
                 status_code=status_code,

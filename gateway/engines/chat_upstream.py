@@ -217,8 +217,20 @@ class OpenAICompatibleChatEngine(ChatEngine):
             self._known_missing_models.clear()
         return list(models)
 
-    async def resolve_model(self, requested_model: str, timeout_s: float) -> str:
-        if self._configured_model:
+    async def resolve_model(
+        self,
+        requested_model: str,
+        timeout_s: float,
+        *,
+        prefer_requested: bool = False,
+    ) -> str:
+        """Resolve the upstream model ID.
+
+        When ``prefer_requested`` is True (used for explicit ``FS_LLM_MODEL_ALIASES`` targets),
+        a matching upstream model wins over ``FS_LLM_MODEL`` so operators can route different
+        aliases to distinct local models while keeping ``FS_LLM_MODEL`` as the default fallback.
+        """
+        if self._configured_model and not (prefer_requested and requested_model):
             return self._configured_model
         now = time.monotonic()
         cache_expired = (
@@ -238,7 +250,12 @@ class OpenAICompatibleChatEngine(ChatEngine):
                 self._known_missing_models.add(requested_model)
         else:
             models = self._known_models
+        if prefer_requested and requested_model and requested_model in {m.id for m in models}:
+            return requested_model
         return _pick_default_model(models, self._configured_model, requested_model)
+
+    async def resolve_alias_target(self, target_model: str, timeout_s: float) -> str:
+        return await self.resolve_model(target_model, timeout_s=timeout_s, prefer_requested=True)
 
     async def complete(self, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
         client = self._get_client()

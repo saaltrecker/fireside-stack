@@ -66,6 +66,10 @@ class ChatEngine(BaseEngine):
     async def resolve_model(self, requested_model: str, timeout_s: float) -> str:
         """Resolve which backend model id will serve this request."""
 
+    async def resolve_alias_target(self, target_model: str, timeout_s: float) -> str:
+        """Resolve an explicit model-alias target, preferring it over a default model when supported."""
+        return await self.resolve_model(target_model, timeout_s=timeout_s)
+
     @abstractmethod
     async def complete(self, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
         """Run a non-streaming chat completion and return the parsed JSON object."""

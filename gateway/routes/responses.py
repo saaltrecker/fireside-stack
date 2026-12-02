@@ -48,6 +48,7 @@ from gateway.routes.chat import (
     execute_chat_completion,
     extract_stream_error,
     next_pumped_chunk,
+    resolve_chat_model,
     start_stream_pump,
 )
 from gateway.runtime import (
@@ -388,8 +389,14 @@ async def create_response(request: Request) -> Any:
     chat_payload, is_stream, pre_adaptations = translate_responses_to_chat(raw_body)
     input_chars = sum(len(str(m.get("content", ""))) for m in chat_payload["messages"])
     tool_count = len(chat_payload.get("tools") or [])
+    requested_model = validate_model_name(chat_payload.get("model"))
 
     if not is_stream:
+        resolution: dict[str, Any] = {
+            "requested_model": requested_model,
+            "resolved_model": "",
+            "aliased": bool(requested_model and requested_model in settings.llm_model_aliases),
+        }
         try:
             chat_result, adaptations, retries = await execute_chat_completion(
                 engine=engine,
@@ -397,12 +404,16 @@ async def create_response(request: Request) -> Any:
                 settings=settings,
                 deadline_s=deadline_s,
                 request=request,
+                resolution_out=resolution,
             )
         except GatewayError as exc:
             outcome = "timeout" if exc.status_code == 504 else ("cancelled" if exc.status_code == 499 else "error")
             call_logger.record(
                 job="responses",
                 engine=engine.engine_label,
+                model=str(resolution.get("resolved_model") or "") or None,
+                requested_model=requested_model or None,
+                aliased=bool(resolution.get("aliased")),
                 duration_ms=(time.monotonic() - t0) * 1000.0,
                 outcome=outcome,
                 status_code=exc.status_code,
@@ -415,6 +426,9 @@ async def create_response(request: Request) -> Any:
             call_logger.record(
                 job="responses",
                 engine=engine.engine_label,
+                model=str(resolution.get("resolved_model") or "") or None,
+                requested_model=requested_model or None,
+                aliased=bool(resolution.get("aliased")),
                 duration_ms=(time.monotonic() - t0) * 1000.0,
                 outcome="error",
                 status_code=502,
@@ -436,6 +450,8 @@ async def create_response(request: Request) -> Any:
             job="responses",
             engine=engine.engine_label,
             model=resp_obj["model"],
+            requested_model=requested_model or None,
+            aliased=bool(resolution.get("aliased")),
             duration_ms=(time.monotonic() - t0) * 1000.0,
             outcome="ok",
             status_code=200,
@@ -460,10 +476,11 @@ async def create_response(request: Request) -> Any:
             raise DeadlineExceededError("responses", deadline_s)
         return rem
 
+    resolved_model = ""
+    aliased = bool(requested_model and requested_model in settings.llm_model_aliases)
     try:
-        requested_model = validate_model_name(chat_payload.get("model"))
-        resolved_model = await run_with_deadline(
-            engine.resolve_model(requested_model, timeout_s=_remaining()),
+        resolved_model, aliased = await run_with_deadline(
+            resolve_chat_model(engine, settings, requested_model, timeout_s=_remaining()),
             deadline_s=_remaining(),
             job="responses",
             request=request,
@@ -500,6 +517,9 @@ async def create_response(request: Request) -> Any:
         call_logger.record(
             job="responses",
             engine=engine.engine_label,
+            model=resolved_model or None,
+            requested_model=requested_model or None,
+            aliased=aliased,
             duration_ms=(time.monotonic() - t0) * 1000.0,
             outcome=outcome,
             status_code=exc.status_code,
@@ -512,6 +532,9 @@ async def create_response(request: Request) -> Any:
         call_logger.record(
             job="responses",
             engine=engine.engine_label,
+            model=resolved_model or None,
+            requested_model=requested_model or None,
+            aliased=aliased,
             duration_ms=(time.monotonic() - t0) * 1000.0,
             outcome="error",
             status_code=502,
@@ -949,6 +972,8 @@ async def create_response(request: Request) -> Any:
                 job="responses",
                 engine=engine.engine_label,
                 model=resolved_model,
+                requested_model=requested_model or None,
+                aliased=aliased,
                 duration_ms=(time.monotonic() - t0) * 1000.0,
                 outcome=outcome,
                 status_code=status_code,
