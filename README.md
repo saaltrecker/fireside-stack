@@ -10,8 +10,8 @@ The HTTP and WebSocket interface layer is decoupled from model runtimes through 
 
 ### Implemented now
 
-- **Interface layer:** All nine HTTP/WebSocket interfaces listed below, request validation (rejecting unknown fields on strict routes), bounded JSON and streaming multipart upload limits, per-request deadlines, client-disconnect cancellation propagation, structured metadata-only call logging, optional bearer-token authentication, startup warm-up with background retry, on-demand warm-up (`POST /admin/warm`), and live health probing (`GET /status`).
-- **Real HTTP forwarding engine (chat only):** `OpenAICompatibleChatEngine` (`FS_CHAT_ENGINE=upstream`) forwards `POST /v1/chat/completions`, `GET /v1/models`, and translated `POST /v1/responses` calls to a local OpenAI-compatible server (`llama-server` or LM Studio), with `trust_env=False` so environment or system proxies never receive prompts.
+- **Interface layer:** All HTTP and WebSocket interfaces listed below (including minimal Anthropic Messages and Ollama chat compatibility endpoints for existing civic platforms), configurable model-name aliasing (`FS_LLM_MODEL_ALIASES`), request validation (rejecting unknown fields on strict routes), bounded JSON and streaming multipart upload limits, per-request deadlines, client-disconnect cancellation propagation, structured metadata-only call logging (recording `requested_model` and `aliased` when a model alias is rewritten), optional bearer-token / `x-api-key` authentication, startup warm-up with background retry, on-demand warm-up (`POST /admin/warm`), and live health probing (`GET /status`).
+- **Real HTTP forwarding engine (chat only):** `OpenAICompatibleChatEngine` (`FS_CHAT_ENGINE=upstream`) forwards `POST /v1/chat/completions`, `GET /v1/models`, and translated `POST /v1/responses`, `POST /v1/messages`, `POST /api/chat`, and `GET /api/tags` calls to a local OpenAI-compatible server (`llama-server` or LM Studio), with `trust_env=False` so environment or system proxies never receive prompts.
 - **Deterministic fake engines (development and tests):** Selectable per job (`FS_*_ENGINE=fake` or `FS_ENGINES=fake` for the six core jobs). Fake engines are never the default: every job defaults to `none` (`not configured`), and `GET /status` reports `"fake engine"` plainly whenever a fake engine is active.
 
 ### Implemented with fake engines only (real model engines not built yet)
@@ -35,8 +35,8 @@ The HTTP and WebSocket interface layer is decoupled from model runtimes through 
 
 - **No downloads or model loading inside requests:** Engines start and warm up during gateway startup (when `FS_WARM_ON_STARTUP=true`) or via an explicit `POST /admin/warm`. If a configured engine fails initial startup warm-up while `FS_WARM_ON_STARTUP=true`, the gateway retries warm-up automatically in the background every `FS_RETRY_AFTER_S` seconds and answers HTTP `503` with `Retry-After` until warm-up succeeds. For `FS_CHAT_ENGINE=upstream`, `warm()` checks `GET /models` and sends a 1-token `/chat/completions` probe against `FS_LLM_MODEL` (or the first non-embedding model from `/models` when unset) so that model is loaded and serving before traffic is accepted. If an upstream server lists unloaded models at `/models` (for example LM Studio with just-in-time loading), set `FS_LLM_MODEL` to the single model to serve and disable just-in-time loading and idle model auto-unload so request-time calls do not load or evict models. `GET /status` probes `GET /models` without running inference.
 - **No outbound internet requests at request time:** Transcription endpoints accept multipart uploads only (no URL fetching). JSON Schema validation uses an empty offline `referencing.Registry()` and rejects external `$ref`/`$dynamicRef`/`$recursiveRef` URIs and unresolvable local references with HTTP `400`. `tiktoken` token-ID encodings are loaded offline during warm-up and block HTTP downloads. FastAPI's built-in `/docs`, `/redoc`, and `/openapi.json` endpoints (which load assets from public CDNs) are disabled. `OpenAICompatibleChatEngine` uses `httpx.AsyncClient(trust_env=False)` so system or environment proxies are ignored; the only outbound network calls made at request time are directly to the operator-configured `FS_LLM_BASE` address when `FS_CHAT_ENGINE=upstream`.
-- **Call log:** One JSON line per HTTP call (excluding `/healthz` liveness probes), per WebSocket session, and per asynchronous transcription job run is written to `FS_LOG_PATH` with timestamp, job, engine label, numeric size counts, duration in milliseconds, outcome, status code (plus `ws_close_code` on WebSocket sessions), and short machine error code. Request text, response text, file names, query strings, and IP addresses are never written to `FS_LOG_PATH`. **Note:** `uvicorn`'s console access log prints client IP addresses and paths unless `--no-access-log` is passed, and `uvicorn`'s `uvicorn.error` logger also prints WebSocket handshake client addresses and request paths at `INFO` level. Always pass `--no-access-log --log-level warning` as shown below.
-- **Authentication:** Optional ASCII bearer token via `FS_API_KEY`. Authentication is **off by default**; the default is intended for `127.0.0.1` or a trusted local network only. Set `FS_API_KEY` before exposing the port beyond localhost. When set, every route except `/healthz` requires `Authorization: Bearer <token>` (`/docs`, `/redoc`, and `/openapi.json` are disabled). Unauthorized WebSocket upgrades are rejected before handshake acceptance, which real ASGI servers (`uvicorn`) return as HTTP `403 Forbidden` (Starlette's `TestClient` surfaces the pre-accept close as `WebSocketDisconnect(code=1008)`). Standard browser `WebSocket` APIs cannot set an `Authorization` header; browser clients must connect through an authenticating same-origin proxy.
+- **Call log:** One JSON line per HTTP call (excluding `/healthz` liveness probes), per WebSocket session, and per asynchronous transcription job run is written to `FS_LOG_PATH` with timestamp, job, engine label, serving `model`, optional `requested_model` and `aliased` (`true` when the incoming model name matched an entry in `FS_LLM_MODEL_ALIASES` or differed from the answering local model), numeric size counts, duration in milliseconds, outcome, status code (plus `ws_close_code` on WebSocket sessions), and short machine error code. Request text, response text, file names, query strings, and IP addresses are never written to `FS_LOG_PATH`. **Note:** `uvicorn`'s console access log prints client IP addresses and paths unless `--no-access-log` is passed, and `uvicorn`'s `uvicorn.error` logger also prints WebSocket handshake client addresses and request paths at `INFO` level. Always pass `--no-access-log --log-level warning` as shown below.
+- **Authentication:** Optional ASCII bearer token via `FS_API_KEY`. Authentication is **off by default**; the default is intended for `127.0.0.1` or a trusted local network only. Set `FS_API_KEY` before exposing the port beyond localhost. When set, every route except `/healthz` requires `Authorization: Bearer <token>` (and `POST /v1/messages` also accepts `x-api-key: <token>` for Anthropic SDK clients; `/docs`, `/redoc`, and `/openapi.json` are disabled). Unauthorized WebSocket upgrades are rejected before handshake acceptance, which real ASGI servers (`uvicorn`) return as HTTP `403 Forbidden` (Starlette's `TestClient` surfaces the pre-accept close as `WebSocketDisconnect(code=1008)`). Standard browser `WebSocket` APIs cannot set an `Authorization` header; browser clients must connect through an authenticating same-origin proxy.
 
 ## Quick start (development with fake engines)
 
@@ -125,7 +125,7 @@ Response (`200 OK`, illustrative, with `X-Gateway-Adapted-Params` listing any ap
 }
 ```
 
-`GET /v1/models` returns `{"object": "list", "data": [{"id": "...", "object": "model", "created": 0, "owned_by": "local"}]}`.
+`GET /v1/models` returns `{"object": "list", "data": [{"id": "...", "object": "model", "created": 0, "owned_by": "local"}]}`. When `FS_LLM_MODEL_ALIASES` is configured, alias names are appended to the list alongside the local model IDs, and requests using an alias are logged with both `requested_model` and `aliased: true`.
 
 ---
 
@@ -509,18 +509,42 @@ Response (`200 OK`, shortened example showing 2 of the 7 job slots with `FS_ENGI
 }
 ```
 
+---
+
+### 10. Anthropic Messages subset: `POST /v1/messages`
+
+Translates a minimal non-streaming subset of the Anthropic Messages API onto the chat completions pipeline so Anthropic-only routes in existing platforms (such as Pol.is collective statements and Claude narrative reports via `ANTHROPIC_BASE_URL`) can run against a local model server.
+
+- **Authentication:** When `FS_API_KEY` is set, accepts either `x-api-key: <token>` (sent by `@anthropic-ai/sdk`) or `Authorization: Bearer <token>`.
+- **Supported fields:** `model` (required, supports `FS_LLM_MODEL_ALIASES`), `max_tokens` (required positive integer), `messages` (roles `user`/`assistant`, string content or `{"type": "text", "text": "..."}` blocks), `system` (optional string or `text` blocks), `temperature`, `top_p`, `stop_sequences`, `stream` (must be `false` or omitted), `output_config` (`effort` mapped to `reasoning_effort` when `FS_LLM_FORWARD_REASONING_EFFORT=true`; `format: {"type": "json_schema", "schema": {...}}` validated strictly offline with one retry), `thinking` (dropped and noted in `X-Gateway-Adapted-Params`), and `metadata` (dropped and noted in `X-Gateway-Adapted-Params`).
+- **Unsupported features:** Streaming (`stream: true`), `tools`, `tool_choice`, image/document content blocks, and unknown top-level fields return HTTP `400` in Anthropic's error envelope `{"type": "error", "error": {"type": "...", "message": "..."}}`.
+- **Call logging:** Recorded under `job: "anthropic_messages"` with `requested_model`, serving `model`, and `aliased`.
+
+---
+
+### 11. Ollama chat subset: `POST /api/chat` and `GET /api/tags`
+
+Translates non-streaming Ollama chat requests onto the chat completions pipeline so clients configured with `OLLAMA_HOST` (such as Pol.is `delphi/umap_narrative/topic_naming.py` with `LLM_PROVIDER=ollama`) can use the gateway without running a separate Ollama daemon.
+
+- `GET /api/tags`: returns `{"models": [{"name": "...", "model": "...", "modified_at": "...", "size": 0, "digest": "", "details": {}}]}` in compact JSON listing available local chat models plus configured `FS_LLM_MODEL_ALIASES`.
+- `POST /api/chat`: supports `model` (required), `messages` (roles `system`/`user`/`assistant` with string content; empty `system` messages are dropped and noted in `X-Gateway-Adapted-Params`), `stream` (must be `false` or omitted), `options` (`temperature`, `top_p`, `num_predict` -> `max_tokens`, `stop`, `seed`; other `options.*` keys dropped and noted), `format` (`""`, `"json"`, or a JSON Schema object validated strictly offline with one retry), `keep_alive` (dropped and noted), and `think` (effort string forwarded or dropped and noted).
+- **Unsupported features:** Streaming (`stream: true`), `tools`, `images`, and unknown top-level fields return HTTP `400` in flat `{"error": "...", "code": "..."}` format (parsed by `ollama.ResponseError`).
+- **Call logging:** Recorded under `job: "ollama"` with `requested_model`, serving `model`, and `aliased`.
+
 ## Parameter adaptations
 
-No request parameter is rewritten silently. Strict routes (`/v1/responses`, `/v1/embeddings`, `/v1/audio/transcriptions*`, `/v1/pii/*`, `/v1/translate`, `/v1/detect`, `/v1/images/generations`, `/admin/warm`) reject unknown fields with HTTP `400`. Applied adaptations on `/v1/chat/completions`, `/v1/responses`, and `/v1/embeddings` are reported in the `X-Gateway-Adapted-Params` response header and summarised below:
+No request parameter is rewritten silently. Strict routes (`/v1/responses`, `/v1/messages`, `/api/chat`, `/v1/embeddings`, `/v1/audio/transcriptions*`, `/v1/pii/*`, `/v1/translate`, `/v1/detect`, `/v1/images/generations`, `/admin/warm`) reject unknown fields with HTTP `400`. Applied adaptations on `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat`, and `/v1/embeddings` are reported in the `X-Gateway-Adapted-Params` response header and summarised below:
 
 | Route(s) | Incoming parameter | Gateway behaviour | Reason |
 |---|---|---|---|
 | `/v1/chat/completions`, `/v1/responses` | `messages[].role: "developer"` | Rewritten to `"system"` | Local Jinja chat templates in `llama-server` and LM Studio expect `"system"`. |
 | `/v1/chat/completions` | `max_completion_tokens` | Rewritten to `max_tokens` (HTTP 400 if both are sent with different values) | Local OpenAI-compatible servers use `max_tokens`. |
 | `/v1/responses` | `max_output_tokens` | Mapped to `max_tokens` | Translated to Chat Completions parameter name. |
-| `/v1/chat/completions`, `/v1/responses` | `model` | Resolved to `FS_LLM_MODEL` if set, else matching upstream model or first non-embedding upstream model; response `model` reports the actual answering model | Avoids mislabelling local outputs with a cloud model alias. |
+| `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat` | `model` | Mapped through `FS_LLM_MODEL_ALIASES` first (explicit target or `*`/empty for the default local model), then `FS_LLM_MODEL` if set, else matching upstream model or first non-embedding upstream model; response `model` reports the actual answering model and `calls.jsonl` logs `requested_model` + `aliased` | Lets unmodified platforms request hosted model IDs while keeping local model identity explicit. |
 | `/v1/chat/completions` | `store`, `metadata`, `service_tier`, `prompt_cache_key`, `safety_identifier`, `verbosity` | Dropped before forwarding upstream (`/v1/responses` rejects these with HTTP 400) | Hosted-service metadata fields not understood by local servers. |
 | `/v1/chat/completions` | `reasoning_effort` | Forwarded by default; dropped only if `FS_LLM_FORWARD_REASONING_EFFORT=false` (`/v1/responses` rejects it with HTTP 400) | Recent `llama-server` builds accept `reasoning_effort`; older servers may reject it. |
+| `/v1/messages` | `output_config.effort`, `output_config.format`, `thinking`, `metadata` | `effort` mapped to `reasoning_effort` (if enabled), `json_schema` format validated offline with one retry, `thinking` and `metadata` dropped | Translates Anthropic Messages controls onto local OpenAI-compatible chat completions. |
+| `/api/chat` | empty `system` message, `options.*`, `format`, `keep_alive`, `think` | Empty `system` message dropped; `options.num_predict` mapped to `max_tokens`; `format` mapped to `response_format`; `keep_alive`, `think`, and unsupported `options.*` dropped | Matches `ollama` client shapes (including Pol.is topic naming) on local OpenAI-compatible servers. |
 | `/v1/embeddings` | `input` as token-ID list(s) | Decoded offline via preloaded `tiktoken` for requested `model` before calling the local embedding engine | Local embedding engines use their own tokenizers, not OpenAI BPE IDs. |
 | `/v1/embeddings` | `model` | Response `model` reports the served local embedding model, not the requested alias | Prevents callers from silently mixing vectors from different embedding spaces. |
 
@@ -540,9 +564,10 @@ All configuration is supplied through `FS_*` environment variables (empty values
 | `FS_IMAGES_ENGINE` | `none` | Image generation engine: `none` or `fake`. |
 | `FS_LLM_BASE` | `http://127.0.0.1:8080/v1` | Base URL of the upstream OpenAI-compatible server when `FS_CHAT_ENGINE=upstream`. |
 | `FS_LLM_MODEL` | `""` | Explicit upstream model ID; when empty, uses the requested ID if listed or the first non-embedding model from `/models`. |
+| `FS_LLM_MODEL_ALIASES` | `""` | Optional map from incoming model names (for example `gpt-4o`, `claude-opus-4-8`, `llama3.1:8b`) to local model IDs (`*` or empty maps to the default local model). Accepts a JSON object (`{"gpt-4o":"*"}`) or comma-separated `alias=target` entries (`gpt-4o=*,claude-opus-4-8=qwen3-local`). |
 | `FS_LLM_API_KEY` | `""` | Optional bearer token sent to `FS_LLM_BASE`. |
 | `FS_LLM_FORWARD_REASONING_EFFORT` | `true` | Forward `reasoning_effort` upstream on `/v1/chat/completions` (`false` drops it and records the drop in `X-Gateway-Adapted-Params`). |
-| `FS_API_KEY` | `""` | Optional ASCII bearer token required on all routes except `/healthz` (`/docs`, `/redoc`, `/openapi.json` are disabled). Empty = auth disabled (trusted local network only). |
+| `FS_API_KEY` | `""` | Optional ASCII bearer token required on all routes except `/healthz` (`POST /v1/messages` also accepts `x-api-key`; `/docs`, `/redoc`, `/openapi.json` are disabled). Empty = auth disabled (trusted local network only). |
 | `FS_WARM_ON_STARTUP` | `true` | Warm all configured engines during gateway startup and retry failed warm-ups every `FS_RETRY_AFTER_S` seconds (`false` requires `POST /admin/warm`). |
 | `FS_WARMUP_TIMEOUT_S` | `60.0` | Timeout in seconds per engine during startup or `/admin/warm`. |
 | `FS_HEALTH_PROBE_TIMEOUT_S` | `5.0` | Timeout in seconds per engine during `GET /status` probes and bounded engine lifecycle calls. |
@@ -550,7 +575,7 @@ All configuration is supplied through `FS_*` environment variables (empty values
 | `FS_DATA_DIR` | `data` | Directory for persisted transcription job state and temporary uploads. |
 | `FS_LOG_PATH` | `<FS_DATA_DIR>/calls.jsonl` | Path to the JSONL metadata call log. |
 | `FS_TIKTOKEN_CACHE_DIR` | `""` | Optional local directory containing pre-cached `tiktoken` BPE files loaded offline during warm-up. |
-| `FS_CHAT_DEADLINE_S` | `120.0` | Per-request deadline in seconds for `/v1/chat/completions`, `/v1/models`, and `/v1/responses`. |
+| `FS_CHAT_DEADLINE_S` | `120.0` | Per-request deadline in seconds for `/v1/chat/completions`, `/v1/models`, `/v1/responses`, `/v1/messages`, `/api/chat`, and `/api/tags`. |
 | `FS_EMBEDDINGS_DEADLINE_S` | `30.0` | Per-request deadline in seconds for `/v1/embeddings`. |
 | `FS_EMBED_MAX_BATCH_SIZE` | `128` | Maximum inputs per `/v1/embeddings` batch. |
 | `FS_EMBED_MAX_ITEM_CHARS` | `32000` | Maximum characters per item in `/v1/embeddings`. |
@@ -586,4 +611,4 @@ pip install -r requirements.txt -r requirements-dev.txt
 pytest
 ```
 
-See [tests/README.md](tests/README.md) for what the offline test suite verifies, its built-in per-test timeout watchdog, and what remains untested until real engines are integrated.
+See [tests/README.md](tests/README.md) for what the offline test suite verifies, its built-in per-test timeout watchdog, and what remains untested until real engines are integrated. See [docs/platform-ai-tests.md](docs/platform-ai-tests.md) for the low-memory integration test plan covering upstream Consul Democracy (`2.6.1`) and upstream Pol.is (`edge`).
