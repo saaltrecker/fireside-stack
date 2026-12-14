@@ -41,9 +41,12 @@ class Asset:
         return self.url.rsplit("/", 1)[1]
 
 
-MODEL = Asset(
+LEGACY_MODEL = Asset(
     "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf",
     639446688, "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031")
+MODEL = Asset(
+    "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+    1280835840, "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223")
 RUNTIME = {
     12: Asset("https://github.com/ggml-org/llama.cpp/releases/download/b12858/llama-b12858-bin-win-cpu-arm64.zip",
               13445359, "74d570544ccc3c5320a82ed47ad4aae34473913d30e1d9be7e4bdeb0dfcba1f2"),
@@ -62,6 +65,15 @@ class SetupError(Exception):
     """Only operator-safe messages should be shown in the setup UI."""
 
 
+def installed_model(receipt):
+    # Preview installations predating model pinning always used the first starter.
+    sha = receipt.get("model_sha", LEGACY_MODEL.sha)
+    for asset in (MODEL, LEGACY_MODEL):
+        if asset.sha == sha:
+            return asset
+    raise SetupError("This connection requires a different Fireside version. Its settings are unchanged.")
+
+
 def native_runtime():
     if os.name == "nt":
         machine, native = ctypes.c_ushort(), ctypes.c_ushort()
@@ -71,7 +83,18 @@ def native_runtime():
                 return RUNTIME[12]
             if native.value == 0x8664:
                 return RUNTIME[9]
-    spec = UNIX.get((platform.system(), platform.machine().lower()))
+    system, arch = platform.system(), platform.machine().lower()
+    if system == "Darwin" and arch == "x86_64":
+        # Python itself may be translated by Rosetta on Apple Silicon.
+        try:
+            if subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.optional.arm64"],
+                                       stderr=subprocess.DEVNULL, timeout=3).strip() == b"1":
+                arch = "arm64"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if system == "Linux" and arch == "arm64":
+        arch = "aarch64"
+    spec = UNIX.get((system, arch))
     if spec:
         target, size, digest = spec
         url = f"https://github.com/ggml-org/llama.cpp/releases/download/b12858/llama-b12858-bin-{target}.tar.gz"
@@ -125,7 +148,7 @@ def acquire(folder, asset, allow_download, report, cancel):
     if not allow_download:
         raise SetupError("The starter is missing or damaged. Choose Download to install it.")
     if shutil.disk_usage(folder).free < asset.size + 200_000_000:
-        raise SetupError("Free at least 1 GB of disk space and try again.")
+        raise SetupError("Free at least 2 GB of disk space and try again.")
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
         tmp = Path(f.name)
     try:
@@ -177,6 +200,9 @@ def bind(port):
     try:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif port:
+            # Reuse a recently closed listener while still refusing another active Fireside.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((HOST, port))
         return sock
     except OSError as exc:
@@ -185,7 +211,8 @@ def bind(port):
 
 
 class Session:
-    def __init__(self, folder, report=lambda message: None, *, cache=None):
+    def __init__(self, folder, report=lambda message: None, *, cache=None, asset=None):
+        self.asset = asset or MODEL
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.cache = Path(cache) if cache else self.folder
@@ -211,10 +238,10 @@ class Session:
     def starter(self, allow_download=False):
         if self.process is not None and self.process.poll() is None:
             return
-        if psutil.virtual_memory().available < 2 * 1024**3:
-            raise SetupError("Free at least 2 GB of memory before starting the model.")
+        if psutil.virtual_memory().available < self.asset.size + 1024**3:
+            raise SetupError("Free about 2.5 GB of memory before starting the model.")
         package = acquire(self.cache, native_runtime(), allow_download, self.report, self.cancel)
-        model = acquire(self.cache, MODEL, allow_download, self.report, self.cancel)
+        model = acquire(self.cache, self.asset, allow_download, self.report, self.cancel)
         self.report("Starting the local model…")
         self.work = tempfile.TemporaryDirectory(dir=self.folder)
         work = Path(self.work.name)
@@ -234,6 +261,7 @@ class Session:
         self.process = subprocess.Popen(
             [str(executable), "--model", str(model), "--host", HOST, "--port", str(port),
              "--api-key-file", str(auth), "--alias", self.model, "--ctx-size", "4096", "--parallel", "1",
+             "--no-repack", "--batch-size", "128", "--ubatch-size", "128",
              "--threads", "2", "--threads-batch", "2", "--no-webui", "--no-mmproj", "--no-agent",
              "--reasoning", "off", "--log-disable", "--offline"],
             cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -243,7 +271,7 @@ class Session:
                       lambda: self.process.poll() is None)
         auth.unlink(missing_ok=True)
 
-    def start(self, selected=None, port=8100, allow_download=False):
+    def start(self, selected=None, port=8100, allow_download=False, *, consul_translation=False):
         self.socket = bind(port)
         self.base = f"http://{HOST}:{self.socket.getsockname()[1]}"
         if selected:
@@ -259,9 +287,10 @@ class Session:
             with keyfile.open("x", encoding="ascii") as f:
                 f.write(secrets.token_urlsafe(32))
         self.key = keyfile.read_text(encoding="ascii").strip()
-        if len(self.key) != 43 or not self.key.isascii() or not self.key.isprintable():
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", self.key):
             raise SetupError("Invalid local gateway key. Restore or remove gateway.key and restart.")
         cfg = Settings(chat_engine="upstream", llm_base=self.backend, llm_model=self.model,
+                       consul_translation=consul_translation,
                        llm_model_aliases=ALIASES, api_key=self.key, llm_api_key=self.backend_key,
                        data_dir=str(self.folder / "data"), log_path=str(self.folder / "data/calls.jsonl"),
                        warmup_timeout_s=90)

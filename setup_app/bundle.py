@@ -24,7 +24,7 @@ def guide(platform):
 Extract this bundle to an empty directory outside your web root. Review the
 files. Run python3 install.py on a Linux host with Python 3.10+ and Docker
 Compose v2. Use a host with no existing fireside project or fireside_clients
-network. First run needs network access for the public Qwen3 0.6B test
+network. First run needs network access for the public Qwen3.5 2B test
 model, images and Python packages. The installer checks the model SHA-256,
 generates a private key on this server and tests a real model response.
 Treat this as a staging trial. Pin and review image and package versions
@@ -62,7 +62,10 @@ Recreate affected containers after environment or network changes. Test with
 invented text. Check the reply in the platform and verify the corresponding
 successful call with docker compose exec fireside tail /tmp/fireside/calls.jsonl
 from this directory. The gateway check alone cannot verify the platform.
-For CONSUL, keep external photo suggestions disabled. For Delphi, use the
+For CONSUL, keep external photo suggestions disabled. The gateway adapts
+the default 2.6.1 translation prompt for German, English and Spanish by
+sending the latest field separately with a translation instruction.
+For Delphi, use the
 Ollama Python client with bearer support, not unauthenticated setup scripts.
 
 4. Undo
@@ -96,7 +99,11 @@ def export_bundle(platform, destination, *, plan=None):
         z.writestr("connection.json", json.dumps(config, indent=2))
         z.writestr(".dockerignore", "*\n!requirements.txt\n!gateway/\n!gateway/**/*.py\n")
         z.writestr(".gitignore", "runtime/\n")
-        for name in ("Dockerfile", "compose.yaml", "install.py"):
+        compose = (server / "compose.yaml").read_text(encoding="utf-8")
+        if platform == "consul":
+            compose = compose.replace("FS_CHAT_ENGINE: upstream", 'FS_CHAT_ENGINE: upstream\n      FS_CONSUL_TRANSLATION: "true"')
+        z.writestr("compose.yaml", compose)
+        for name in ("Dockerfile", "install.py"):
             z.write(server / name, name)
         if plan:
             z.write(server / "connect.py", "connect.py")

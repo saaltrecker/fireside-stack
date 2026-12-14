@@ -101,6 +101,28 @@ def test_private_server_keys_are_stable(tmp_path):
     assert first.startswith(b"FIRESIDE_KEY=") and first == (tmp_path / "client.env").read_bytes()
 
 
+@pytest.mark.parametrize("provider", ["openai", "ollama", "anthropic"])
+@pytest.mark.parametrize("answer,good", [("Bus.", True), ("Park", False), ("", False), ("Maybe a bus", False)])
+def test_protocol_probe_rejects_nonempty_wrong_answers(provider, answer, good, monkeypatch):
+    from setup_app import connectors
+    import httpx
+
+    def handle(request):
+        body = {"choices": [{"message": {"content": answer}}],
+                "message": {"content": answer}, "content": [{"text": answer}]}
+        return httpx.Response(200, json=body)
+
+    client = httpx.Client
+    monkeypatch.setattr(connectors.httpx, "Client",
+                        lambda **opts: client(transport=httpx.MockTransport(handle), **opts))
+    session = SimpleNamespace(base="http://127.0.0.1:1234", key="test")
+    if good:
+        assert connectors.check(session, connectors.PROFILES[provider]) == answer
+    else:
+        with pytest.raises(SetupError, match="transport question"):
+            connectors.check(session, connectors.PROFILES[provider])
+
+
 def test_refuse_unverified_download(tmp_path, monkeypatch):
     asset = Asset("https://example.invalid/runtime.zip", 4, digest(b"good"))
     response = io.BytesIO(b"evil")

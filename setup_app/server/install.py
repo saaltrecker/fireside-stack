@@ -59,12 +59,12 @@ def key_files(folder, client_var):
 PROBE = """
 import json, os, urllib.request
 req = urllib.request.Request('http://127.0.0.1:8100/v1/chat/completions',
-    data=json.dumps(dict(model='fireside-local', messages=[dict(role='user', content='Reply with the word park.')],
-                         max_tokens=20, stream=False)).encode(),
+    data=json.dumps(dict(model='fireside-local', messages=[dict(role='user', content='Reply with one word: park or bus. Which has wheels?')],
+                         max_tokens=24, temperature=0, stream=False)).encode(),
     headers={'Authorization': 'Bearer ' + os.environ['FS_API_KEY'], 'Content-Type': 'application/json'})
 with urllib.request.urlopen(req,timeout=60) as result:
-    if not json.load(result)['choices'][0]['message']['content'].strip():
-        raise ValueError('Empty answer')
+    if json.load(result)['choices'][0]['message']['content'].strip().casefold().rstrip('.!') != 'bus':
+        raise ValueError('Incorrect answer to the transport question')
 """
 
 
@@ -79,7 +79,7 @@ def main():
     subprocess.run([*compose, "version"], check=True)
     key_files(folder, config["client_var"])
     subprocess.run([*compose, "config", "--quiet"], check=True)
-    print("Checking the starter model. The first run downloads about 640 MB.", flush=True)
+    print(f"Checking the starter model. The first run downloads about {(config['size'] + 999999) // 1000000} MB.", flush=True)
     fetch_model(folder, config)
     subprocess.run([*compose, "up", "-d", "--build"], check=True)
     print("Waiting for a real response from the private gateway…", flush=True)

@@ -8,6 +8,8 @@ Examples assume sibling checkouts in `$HOME/dev`. Adjust the paths for your mach
 
 ## 1. Verification boundary (what is verified vs. pending)
 
+The assistant sets `FS_CONSUL_TRANSLATION=true` only for the CONSUL server bundle. An equivalent setting applies to new local CONSUL connections. Other installations leave this off. The adapter recognizes only the default 2.6.1 translation template, with English, German or Spanish as the requested target. For a sequence of fields with the same target it sends only the last field as user text, with a separate instruction identifying the language. Unrecognized or customized requests pass through. The response header `X-Gateway-Adapted-Params` includes `consul:translation-field` when used. Check [test results and limitations](evidence.md) before enabling any feature.
+
 - **Verified by running offline tests:** Gateway model-name aliasing (`FS_LLM_MODEL_ALIASES`), requested-model call logging (`requested_model`, `aliased`), `POST /v1/chat/completions`, `GET /v1/models`, `POST /v1/messages` (Anthropic Messages subset), `POST /api/chat`, and `GET /api/tags` (Ollama subset) were tested against a scripted fake upstream server via `pytest` (`89 passed`, including `tests/test_aliases.py`, `tests/test_anthropic.py`, and `tests/test_ollama.py`).
 - **Verified by reading upstream source code and pinned SDKs:** Every route, environment variable, secret key, model name, wire payload, and container definition referenced below was verified directly in:
   - Consul Democracy `2.6.1` (`0f268cbe6c1253fc13f4f2fc0613f032e8a502a5`, cloned at `$HOME/dev/consul-upstream`) and its pinned `ruby_llm` `1.9.2` (`bf218bd9`) and `pexels` `0.5.0`.

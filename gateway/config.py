@@ -146,6 +146,7 @@ class Settings(BaseModel):
     llm_model: str = ""
     llm_api_key: str = ""
     llm_forward_reasoning_effort: bool = True
+    consul_translation: bool = False
     # Optional map from client-requested model names (e.g. "gpt-4o", "claude-opus-4-8")
     # to local upstream model IDs ("" or "*" selects the gateway's default local model).
     llm_model_aliases: dict[str, str] = Field(default_factory=dict)
@@ -276,6 +277,7 @@ class Settings(BaseModel):
             llm_model=_env_str("FS_LLM_MODEL", ""),
             llm_api_key=_env_str("FS_LLM_API_KEY", ""),
             llm_forward_reasoning_effort=_env_bool("FS_LLM_FORWARD_REASONING_EFFORT", True),
+            consul_translation=_env_bool("FS_CONSUL_TRANSLATION", False),
             llm_model_aliases=_parse_model_aliases(_env_str("FS_LLM_MODEL_ALIASES", "")),
             api_key=_env_str("FS_API_KEY", ""),
             warm_on_startup=_env_bool("FS_WARM_ON_STARTUP", True),

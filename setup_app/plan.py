@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 from .connectors import PROFILES
-from .runtime import MODEL, SetupError, native_runtime
+from .runtime import MODEL, SetupError, native_runtime, verified
 
 COMPOSE = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
 # Only configure a protocol when the app actually declares its endpoint and credential.
@@ -108,18 +108,24 @@ class Plan:
                  digest(self.deployment), self.services, MODEL.sha]
         return digest(json.dumps(parts).encode())[:24]
 
-    def public(self):
+    def public(self, cache=None):
+        note = (" Fireside adapts standard English, German and Spanish translation requests. "
+                "Check meaning on fictional proposals before enabling the feature.") if self.profile == "consul" else ""
         if self.compose:
             return dict(action="prepare_private_deployment", application=self.root.name,
                         interface=PROFILES[self.profile].name, services=self.services,
-                        summary="Prepare an isolated gateway for the server running this app. No app changes yet.",
+                        summary="Prepare an isolated gateway for the server running this app. No app changes yet." + note,
                         approval=self.fingerprint)
         package = native_runtime()
+        missing = [asset for asset in (package, MODEL)
+                   if cache is None or not verified(cache / asset.name, asset)]
+        approval = digest(json.dumps([self.fingerprint, package.sha,
+                                     [asset.sha for asset in missing]]).encode())[:24]
         return dict(action="connect_local_app", application=self.root.name,
                     interface=PROFILES[self.profile].name, runtime=package.name,
-                    download_mb=(package.size + MODEL.size + 999999) // 1000000,
-                    summary="Install a private test model, test its reply, back up and update the app’s AI settings.",
-                    approval=self.fingerprint)
+                    download_mb=(sum(asset.size for asset in missing) + 999999) // 1000000,
+                    summary="Install a private test model, test its reply, back up and update the app’s AI settings." + note,
+                    approval=approval)
 
     def changes(self, base, key):
         p = PROFILES[self.profile]
@@ -201,17 +207,20 @@ def ensure_private(root, name):
             raise SetupError("The settings file is tracked or could enter version control. Use private app settings.")
 
 
+def private_mode(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (
+            hasattr(os, "geteuid") and info.st_uid != os.geteuid()):
+        raise SetupError("The selected file is shared or belongs to a different account.")
+    mode = stat.S_IMODE(info.st_mode)
+    if os.name != "nt" and mode & 0o077:
+        raise SetupError("The app settings are accessible to other accounts. Protect the file first.")
+    return mode
+
+
 def atomic(path, content, expected=None):
     """Refuse concurrent edits, symlinks and changes to another user's file."""
-    mode = 0o600
-    if expected is not None:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (
-                hasattr(os, "geteuid") and info.st_uid != os.geteuid()):
-            raise SetupError("The selected file is shared or belongs to a different account.")
-        mode = stat.S_IMODE(info.st_mode)
-        if os.name != "nt" and mode & 0o077:
-            raise SetupError("The app settings are readable by other accounts. Protect the file first.")
+    mode = private_mode(path) if expected is not None else 0o600
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
     try:

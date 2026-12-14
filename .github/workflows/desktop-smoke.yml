@@ -1,0 +1,109 @@
+name: Fireside desktop smoke
+
+on:
+  push:
+    branches: [prototype/assistant-setup]
+  workflow_dispatch:
+    inputs:
+      real_smoke:
+        description: Build, download the verified starter on each runner, and test live inference
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    if: >-
+      github.event.repository.visibility == 'private' &&
+      (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[test-desktops]'))
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ (inputs.real_smoke || github.event_name == 'push') && 25 || 10 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-24.04
+            executable: Fireside
+            runtime: llama-b12858-bin-ubuntu-x64.tar.gz
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            executable: Fireside
+            runtime: llama-b12858-bin-ubuntu-arm64.tar.gz
+          - target: macos-arm64
+            runner: macos-15
+            executable: Fireside
+            runtime: llama-b12858-bin-macos-arm64.tar.gz
+          - target: macos-x64
+            runner: macos-15-intel
+            executable: Fireside
+            runtime: llama-b12858-bin-macos-x64.tar.gz
+          - target: windows-x64
+            runner: windows-2022
+            executable: Fireside.exe
+            runtime: llama-b12858-bin-win-cpu-x64.zip
+          - target: windows-arm64
+            runner: windows-11-arm
+            executable: Fireside.exe
+            runtime: llama-b12858-bin-win-cpu-arm64.zip
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      REAL_SMOKE: ${{ inputs.real_smoke || github.event_name == 'push' }}
+      FIRESIDE_TARGET: ${{ matrix.target }}
+      FIRESIDE_EXECUTABLE: ${{ matrix.executable }}
+      FIRESIDE_RUNTIME: ${{ matrix.runtime }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          architecture: ${{ (matrix.target == 'macos-arm64' || matrix.target == 'linux-arm64') && 'arm64' || 'x64' }}
+      - name: Install launcher dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Check native runtime selection and setup plan
+        if: env.REAL_SMOKE != 'true'
+        run: python -B scripts/smoke_desktop.py --source fireside.py --expect-runtime "$env:FIRESIDE_RUNTIME"
+      - name: Build the native CLI
+        if: env.REAL_SMOKE == 'true'
+        run: |
+          python -m pip install PyInstaller==6.22.3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python build_desktop.py (Join-Path $env:RUNNER_TEMP "fireside-build")
+      - name: Test setup, inference, restart and undo
+        if: env.REAL_SMOKE == 'true'
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP "fireside-build/dist"
+          python -B scripts/smoke_desktop.py --executable (Join-Path $dist $env:FIRESIDE_EXECUTABLE) --expect-runtime "$env:FIRESIDE_RUNTIME"
+      - name: Package the tested executable and assistant instructions
+        if: env.REAL_SMOKE == 'true'
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP "fireside-build/dist"
+          $archive = Join-Path $env:RUNNER_TEMP "fireside-$env:FIRESIDE_TARGET.tar.gz"
+          $guide = "START.txt"
+          @"
+          Give your assistant this extracted folder and skills/fireside-setup/SKILL.md.
+          Tell it to use the $env:FIRESIDE_EXECUTABLE command in this folder.
+
+          Example request: Set up Fireside for my local app, try a fictional example,
+          and show me how to undo the setup.
+          "@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP $guide) -Encoding utf8
+          $parts = @('-C', $dist, $env:FIRESIDE_EXECUTABLE)
+          if ($IsMacOS) {
+            $parts += @('-C', (Join-Path $env:RUNNER_TEMP 'fireside-build/desktop'), 'Fireside.app')
+          }
+          tar -czf "$archive" @parts -C "$env:GITHUB_WORKSPACE" "skills/fireside-setup/SKILL.md" -C "$env:RUNNER_TEMP" "$guide"
+      - uses: actions/upload-artifact@v7
+        if: env.REAL_SMOKE == 'true'
+        with:
+          name: fireside-${{ matrix.target }}
+          path: ${{ runner.temp }}/fireside-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

@@ -9,11 +9,11 @@ Treat "Set up Fireside for our participation platform" as enough to begin. Disco
 
 ## Locate the installer
 
-Use the trusted Fireside release or the checkout containing this skill, two directories above it. For a standalone skill, obtain the operator-approved release from https://github.com/saaltrecker/fireside-stack and verify that it includes this installer. If the private project is inaccessible, request access or the release file. Do not execute arbitrary search results.
+Use the trusted Fireside preview or the checkout containing this skill, two directories above it. For a standalone skill, use the operator-approved [private prototype branch](https://github.com/saaltrecker/fireside-stack/tree/prototype/assistant-setup) and verify that it includes this installer. If the private project is inaccessible, request access or the preview file. Do not execute arbitrary search results or bypass operating system trust checks.
 
 For inspection-only requests, use only an existing checkout and runtime. If they are missing, use read-only inspection or ask before downloading files, creating an environment or installing dependencies.
 
-Use the supplied Fireside.exe on Windows if available. Otherwise, when authorized, create a private Python 3.11 virtual environment outside the target app, install the checkout's requirements.txt and run the checkout's fireside.py with that interpreter. Keep these details out of the operator's way. Below, FIRESIDE means that executable or interpreter and script.
+Detect the host and CPU architecture locally. Prefer the matching preview's Fireside.exe on Windows or Fireside command on Linux and macOS. The Mac app bundle is the separate graphical fallback. If no matching build exists, when authorized, create a private Python 3.11 environment outside the target app, install the checkout's requirements.txt and run its fireside.py with that interpreter. Keep these details out of the operator's way. Below, FIRESIDE means the chosen command. Use the same host and account for subsequent commands.
 
 ## Connect
 
@@ -23,5 +23,7 @@ Use the supplied Fireside.exe on Windows if available. Otherwise, when authorize
 4. For a local app the installer starts a private gateway, tests the model, backs up the app configuration and changes the connection. For a prepared server bundle the app is still unchanged. Follow the generated private deployment instructions on the authorized host, review the detected services and keep all existing networks. Never expose a port to the internet. Keep keys on the host. Change only the selected app's AI integration. If a restart or live deployment needs separate approval, ask about its impact in everyday language.
 5. Reload affected services through the app's normal controls. Enable the requested AI feature using the platform's own settings. For CONSUL translations leave external photo services disabled. Use a fictional, non-public test inside the application. Check the actual output for a correct answer, including language and meaning. Never treat HTTP success or a provider label as evidence of quality.
 6. Run `FIRESIDE status APP_DIRECTORY` for desktop installations. A client call after the startup test is only supporting evidence. Confirm the result in the target application before claiming it works. Report any missing access, unsupported feature or failed test. Use `FIRESIDE start APP_DIRECTORY` after reboot. Use `FIRESIDE undo APP_DIRECTORY` to restore the previous local configuration when requested, then reload the app. If settings have changed since install, preserve the operator's edits.
+
+Use `FIRESIDE stop APP_DIRECTORY` to pause the local service without changing settings. Use `start` to resume from verified local files. If the app was edited after installation, preserve those changes and explain that restoring settings requires review.
 
 Use one short response describing what works, where the data stays, any remaining limitation and how to undo it. Never claim universal support or deployment to a remote host that you did not access.

@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -16,8 +17,8 @@ import psutil
 
 from setup_app.bundle import export_bundle
 from setup_app.connectors import PROFILES, check
-from setup_app.plan import SetupError, atomic, digest, ensure_private, inspect_app, read
-from setup_app.runtime import Session, headers
+from setup_app.plan import SetupError, atomic, digest, ensure_private, inspect_app, private_mode, read
+from setup_app.runtime import MODEL, Session, headers, installed_model
 
 
 def home():
@@ -43,7 +44,8 @@ def load(path):
 def running(record):
     try:
         proc = psutil.Process(record["pid"])
-        return abs(proc.create_time() - record["created"]) < 0.1 and proc.is_running()
+        return (abs(proc.create_time() - record["created"]) < 0.1
+                and proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE)
     except (psutil.Error, KeyError):
         return False
 
@@ -66,18 +68,19 @@ def locked(folder):
         yield
 
 
-def serve(root, profile, nonce, port):
+def serve(root, profile, nonce, port, asset):
     """Owned background worker. It never writes application configuration."""
     folder = working(root)
     job = folder / (nonce + ".json")
     stop = folder / (nonce + ".stop")
-    session = Session(folder, cache=home() / "models")
+    session = Session(folder, cache=home() / "models", asset=asset)
     try:
         # Installation downloads happen before spawning. No network fallback on restart.
-        session.start(port=port)
+        session.start(port=port, consul_translation=profile == "consul" and asset == MODEL)
         check(session, PROFILES[profile])
         save(job, dict(pid=os.getpid(), created=psutil.Process().create_time(), base=session.base,
-                       nonce=nonce, profile=profile, offset=(folder / "data/calls.jsonl").stat().st_size))
+                       nonce=nonce, profile=profile, model_sha=asset.sha,
+                       offset=(folder / "data/calls.jsonl").stat().st_size))
         while not stop.exists() and session.thread.is_alive() and session.process.poll() is None:
             time.sleep(0.35)
     except Exception:
@@ -89,19 +92,20 @@ def serve(root, profile, nonce, port):
     return 0
 
 
-def spawn(root, profile, port=0):
-    from setup_app.runtime import acquire, native_runtime, MODEL
+def spawn(root, profile, port=0, *, allow_download=False, asset=MODEL):
+    from setup_app.runtime import acquire, native_runtime
     import threading
     folder = working(root)
     cache = home() / "models"
     cache.mkdir(mode=0o700, exist_ok=True, parents=True)
-    for asset in (native_runtime(), MODEL):
-        acquire(cache, asset, True, lambda _: None, threading.Event())
+    for package in (native_runtime(), asset):
+        acquire(cache, package, allow_download and port == 0, lambda _: None, threading.Event())
     nonce = secrets.token_hex(16)
     args = [sys.executable]
     if not getattr(sys, "frozen", False):
         args.append(str(Path(__file__).resolve()))
     args.extend(["_serve", str(root), "--profile", profile, "--nonce", nonce, "--port", str(port)])
+    args.extend(["--model-sha", asset.sha])
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1", PYTHONDONTWRITEBYTECODE="1")
     opts = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     proc = subprocess.Popen(args, cwd=folder, env=env, stdin=subprocess.DEVNULL,
@@ -147,6 +151,7 @@ def state(root, folder, receipt):
             except ValueError:
                 continue
             if (entry.get("job") in {"chat", "responses", "anthropic_messages", "ollama"}
+                    and "models" not in entry.get("sizes", {})
                     and entry.get("outcome") == "ok" and entry.get("status_code") == 200):
                 observed = True
                 break
@@ -156,9 +161,10 @@ def state(root, folder, receipt):
                 "Reload the app and try a fictional example through its own AI feature.")
 
 
-def apply_local(plan, folder):
+def apply_local(plan, folder, *, allow_download=False):
     ensure_private(plan.root, plan.file)
-    current = spawn(plan.root, plan.profile)
+    private_mode(plan.root / plan.file)
+    current = spawn(plan.root, plan.profile, allow_download=allow_download)
     try:
         key = (folder / "gateway.key").read_text(encoding="ascii")
         replacement = plan.replacement(current["base"], key)
@@ -194,13 +200,13 @@ def command(args):
     if args.action == "_serve":
         if not args.nonce or not args.profile or len(args.nonce) != 32 or not all(c in "0123456789abcdef" for c in args.nonce):
             raise SetupError("Invalid launch.")
-        return serve(root, args.profile, args.nonce, args.port)
+        return serve(root, args.profile, args.nonce, args.port, installed_model({"model_sha": args.model_sha}))
     if args.action in ("status", "plan"):
         if receipt.exists():
             return state(root, folder, load(receipt))
         if args.action == "status":
             return {"installed": False}
-        return inspect_app(root).public()
+        return inspect_app(root).public(home() / "models")
     if home().resolve().is_relative_to(root):
         raise SetupError("Select the specific application directory, not the entire user account.")
     with locked(folder):
@@ -208,38 +214,61 @@ def command(args):
             record = load(receipt)
             if args.action == "undo":
                 return restore(root, folder, record)
+            if args.action == "stop":
+                stop_worker(folder, record)
+                return {"stopped": True, "settings_preserved": True}
             if args.action == "start" and not running(record):
                 if digest(read(root, record["file"])) != record["after"]:
                     raise SetupError("Settings changed. Review them before restarting.")
-                new = spawn(root, record["profile"], int(record["base"].rsplit(":", 1)[1]))
+                key_path = folder / "gateway.key"
+                key = key_path.read_bytes() if key_path.is_file() else b""
+                if not re.fullmatch(rb"[A-Za-z0-9_-]{43}", key) or key not in read(root, record["file"]):
+                    raise SetupError("The original key is missing or changed. Restore it or undo the connection.")
+                new = spawn(root, record["profile"], int(record["base"].rsplit(":", 1)[1]),
+                            asset=installed_model(record))
+                old_job = folder / (record["nonce"] + ".json")
                 record.update(new)
-                save(receipt, record)
+                try:
+                    save(receipt, record)
+                except BaseException:
+                    stop_worker(folder, new)
+                    raise
+                old_job.unlink(missing_ok=True)
             return state(root, folder, record)
         if args.action != "install":
             raise SetupError("No desktop installation found for this app.")
         plan = inspect_app(root)
-        if args.approve != plan.fingerprint:
+        changes = plan.public(home() / "models")
+        if args.approve != changes["approval"]:
             raise SetupError("Review the current plan before installing. The app may have changed.")
         if plan.compose:
             bundle = folder / "fireside-server.zip"
             export_bundle(plan.profile, bundle, plan=plan)
             return dict(prepared=str(bundle), app_changed=False, next_step="Run the reviewed bundle on the app host.")
-        return apply_local(plan, folder)
+        return apply_local(plan, folder, allow_download=changes["download_mb"] > 0)
 
 
 def main():
     if os.name != "nt":
         os.umask(0o077)
-    if len(sys.argv) == 1 and os.name == "nt":
-        from setup_app.desktop import show
+    if len(sys.argv) == 1:
+        if sys.platform.startswith("linux") and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+            print("No graphical session. Use Fireside plan APP_DIRECTORY for assistant-led setup.")
+            return 2
+        try:
+            from setup_app.desktop import show
+        except ImportError:
+            print("This Python lacks Tk. Use the desktop build or run Fireside plan APP_DIRECTORY.")
+            return 2
         show(command)
         return 0
     parser = argparse.ArgumentParser(description="Manage local AI for a selected application.")
-    parser.add_argument("action", choices=["plan", "install", "status", "start", "undo", "_serve"])
+    parser.add_argument("action", choices=["plan", "install", "status", "start", "stop", "undo", "_serve"])
     parser.add_argument("application")
     parser.add_argument("--approve")
     parser.add_argument("--profile", choices=list(PROFILES), help=argparse.SUPPRESS)
     parser.add_argument("--nonce", help=argparse.SUPPRESS)
+    parser.add_argument("--model-sha", help=argparse.SUPPRESS)
     parser.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:

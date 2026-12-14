@@ -4,9 +4,9 @@ Fireside lets a community run AI for its participation platform on a computer or
 
 > Set up Fireside for our participation site and check that it works.
 
-[Start with your assistant](docs/assistant-install.md) or open the portable Windows app. An assistant with access to the host can use the [installation skill](skills/fireside-setup/SKILL.md) to identify the connection, install the local model and check the result. The operator should not have to identify their operating system, model format or server layout.
+[Start with your assistant](docs/assistant-install.md) or open the desktop preview for your computer. An assistant with access to the host can use the [installation skill](skills/fireside-setup/SKILL.md) to identify the connection, install the local model and check the result. The operator should not have to identify their operating system, model format or server layout.
 
-**Prototype status.** A separate client completed the Windows setup, local request and undo test. The Pol.is Delphi topic-naming component produced a relevant label. The starter model failed a CONSUL translation prompt. Full platform deployments and production quality remain unverified. Read the [test evidence](docs/evidence.md).
+**Prototype status.** A separate client completed setup, six fictional proposal labels, authenticated local inference, restart and undo on Windows ARM64 and Ubuntu ARM64 under WSL. Native Mac testing is pending. The Pol.is Delphi topic-naming component produced a relevant label. A CONSUL translation adapter improved the results, with remaining errors in precision. Full platform deployments and production quality remain unverified. Read the [test evidence](docs/evidence.md).
 
 ## For developers
 
@@ -59,7 +59,7 @@ The core gateway runs independently of the assistant and installer. Its routes a
 These experimental CPU engines need additional Python packages and operator-provided model files. They are disabled by default. Models load from disk during warm-up.
 
 - Embeddings use <code>FS_EMBEDDINGS_ENGINE=local</code> and <code>FS_EMBED_MODEL_DIR</code> with sentence-transformers, torch and local safetensors weights.
-- Recorded speech uses <code>FS_TRANSCRIPTION_ENGINE=whisper</code> and <code>FS_WHISPER_DIR</code> with faster-whisper and NumPy. Use 16-bit mono or stereo PCM WAV, 8 to 48 kHz, at most one hour. Optional sherpa-onnx clustering uses both <code>FS_SPEAKER_SEGMENTATION</code> and <code>FS_SPEAKER_EMBEDDING</code> files. Only automatic speaker counts and a single language hint are supported.
+- Recorded speech uses <code>FS_TRANSCRIPTION_ENGINE=whisper</code> and <code>FS_WHISPER_DIR</code> with faster-whisper and NumPy. Use 16-bit mono or stereo PCM WAV, 8 to 48 kHz, at most one hour. Optional sherpa-onnx clustering uses both <code>FS_SPEAKER_SEGMENTATION</code> and <code>FS_SPEAKER_EMBEDDING</code> files. Speaker counts are automatic by default. For an exact count, enable diarization and set <code>min_speakers</code> and <code>max_speakers</code> to the same positive integer. The engine returns an error if clustering cannot produce that many speakers. Transcription supports a single language hint.
 - Personal data detection uses <code>FS_PII_ENGINE=gliner</code> and <code>FS_GLINER_DIR</code> with GLiNER and torch. Validate it for your context. Do not rely on it as the sole privacy control.
 
 ### Test engines only

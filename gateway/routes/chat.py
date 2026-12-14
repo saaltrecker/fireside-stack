@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from gateway.auth import require_auth
 from gateway.config import Settings
+from gateway.consul_translation import translate_latest_field
 from gateway.engines.base import ChatEngine
 from gateway.errors import (
     DeadlineExceededError,
@@ -428,6 +429,8 @@ def adapt_chat_payload(
     """
     adapted = copy.deepcopy(body)
     changes: list[str] = []
+    if settings.consul_translation and translate_latest_field(adapted):
+        changes.append("consul:translation-field")
 
     requested_model = validate_model_name(adapted.get("model"))
     if resolved_model and requested_model != resolved_model:

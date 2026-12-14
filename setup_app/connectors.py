@@ -32,7 +32,8 @@ PROFILES = {
     "consul": Profile("CONSUL Democracy", "openai", "gpt-4o-mini",
         "Set FIRESIDE_KEY for Rails and workers. Merge these two lines under the existing llm: "
         "in config/secrets.yml. Restart both. In Admin → Settings → Global Settings → LLM Settings, "
-        "choose OpenAI and gpt-4o-mini. Enable translations and try Translate Page on a sample proposal."),
+        "choose OpenAI and gpt-4o-mini. In staging, test Translate Page on fictional proposals. "
+        "Check each language, number, location and negation with a fluent reviewer before enabling it for participants."),
     "polis": Profile("Pol.is · Delphi", "ollama", "llama3.1:8b",
         "Set these variables and OLLAMA_API_KEY for the Delphi worker using the Ollama Python client. "
         "Restart it and try topic naming on a sample discussion. Skip the separate Ollama download script."),
@@ -66,6 +67,6 @@ def check(session, profile):
             body.update(max_tokens=24, temperature=0)
             data = c.post("/v1/chat/completions", json=body).raise_for_status().json()
             text = data["choices"][0]["message"]["content"]
-    if not isinstance(text, str) or not text.strip():
-        raise SetupError("The model gave an empty reply. Try another local chat model.")
+    if not isinstance(text, str) or text.strip().casefold().rstrip(".!") != "bus":
+        raise SetupError("The local model failed a simple transport question. Try another local chat model.")
     return text.strip()

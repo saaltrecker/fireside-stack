@@ -19,6 +19,7 @@ services:
     image: ghcr.io/ggml-org/llama.cpp:server
     command: ["--model", "/models/starter.gguf", "--host", "0.0.0.0", "--port", "8080",
               "--alias", "fireside-local", "--ctx-size", "4096", "--parallel", "1",
+              "--no-repack", "--batch-size", "128", "--ubatch-size", "128",
               "--threads", "2", "--reasoning", "off", "--log-disable", "--offline", "--no-webui"]
     volumes: ["./runtime/starter.gguf:/models/starter.gguf:ro"]
     networks: [inference]
