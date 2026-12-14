@@ -62,8 +62,9 @@ def test_api_chat_polis_topic_naming_shape_drops_empty_system_strips_reasoning_a
             "/api/chat",
             json={
                 "model": "llama3.1:8b",
+                "tools": [],  # ollama-python 0.6.1 includes this even with no tools requested
                 "messages": [
-                    {"role": "system", "content": ""},
+                    {"role": "system"},
                     {"role": "user", "content": "SecretTopicClusterComments123"},
                 ],
                 "stream": False,
@@ -87,6 +88,7 @@ def test_api_chat_polis_topic_naming_shape_drops_empty_system_strips_reasoning_a
         assert sent["model"] == "qwen3-local"
         assert sent["messages"] == [{"role": "user", "content": "SecretTopicClusterComments123"}]
         assert sent["stream"] is False
+        assert "tools" not in sent
 
     log_text = (tmp_path / "calls.jsonl").read_text(encoding="utf-8")
     assert "SecretTopicClusterComments123" not in log_text
@@ -188,7 +190,8 @@ def test_api_ollama_auth_warmup_and_flat_errors(tmp_path: Path) -> None:
         # Streaming, unknown fields, tools, images, and empty messages return flat 400.
         for bad_payload in (
             {"model": "qwen3-local", "messages": [{"role": "user", "content": "hi"}], "stream": True},
-            {"model": "qwen3-local", "messages": [{"role": "user", "content": "hi"}], "tools": []},
+            {"model": "qwen3-local", "messages": [{"role": "user", "content": "hi"}], "tools": [{}]},
+            {"model": "qwen3-local", "messages": [{"role": "user", "content": "hi"}], "tools": {}},
             {"model": "qwen3-local", "messages": [{"role": "user", "content": "hi", "images": ["abc"]}]},
             {"model": "qwen3-local", "messages": [{"role": "system", "content": ""}]},
             {"messages": [{"role": "user", "content": "hi"}]},

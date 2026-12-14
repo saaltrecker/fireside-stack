@@ -10,7 +10,7 @@ plus configured aliases in compact JSON so both ``ollama.Client.list()`` and
 Supported POST /api/chat fields:
   model, messages (roles system/user/assistant with string content), stream
   (must be false), options, format ("" / "json" / JSON Schema object),
-  keep_alive, think.
+  keep_alive, think, tools (empty list only, sent by ollama-python).
 
 Streaming, tools, image inputs, and unknown fields return HTTP 400 in flat
 ``{"error": "...", "code": "..."}`` format (parsed by ``ollama.ResponseError``).
@@ -51,6 +51,7 @@ SUPPORTED_OLLAMA_CHAT_FIELDS: frozenset[str] = frozenset(
         "format",
         "keep_alive",
         "think",
+        "tools",
     }
 )
 
@@ -73,6 +74,8 @@ def translate_ollama_to_chat(body: Any, settings: Settings) -> tuple[dict[str, A
     if not isinstance(body, dict):
         raise InvalidRequestError("Request body must be a JSON object.", style="flat")
 
+    if "tools" in body and body["tools"] != []:
+        raise InvalidRequestError("Tools are not supported on /api/chat.", code="unsupported_field", style="flat")
     unknown = sorted(set(body.keys()) - SUPPORTED_OLLAMA_CHAT_FIELDS)
     if unknown:
         raise InvalidRequestError(
@@ -125,7 +128,8 @@ def translate_ollama_to_chat(body: Any, settings: Settings) -> tuple[dict[str, A
                 code="unsupported_field",
                 style="flat",
             )
-        content = msg.get("content")
+        # ollama-python 0.6.1 drops falsy fields, including an empty system prompt.
+        content = msg.get("content", "" if role == "system" else None)
         if not isinstance(content, str):
             raise InvalidRequestError(f"messages[{idx}].content must be a string.", style="flat")
         # Pol.is topic_naming calls get_response("", prompt), producing an empty system message.

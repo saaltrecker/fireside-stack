@@ -1,5 +1,18 @@
 # downloaded model files
 models/
+private/
+runs/
+.env
+.env.*
+*.pem
+*.key
+*.gguf
+*.onnx
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.dpapi
 # audio, transcripts and job state
 data/
 # call log (sizes and timings, written at run time)
@@ -11,3 +24,10 @@ __pycache__/
 .venv/
 *.egg-info/
 .mypy_cache/
+build/
+dist/
+*.spec
+*.exe
+*.dll
+runtime/
+bench/*_result.json

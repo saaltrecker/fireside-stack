@@ -1,12 +1,52 @@
-# fireside-stack gateway
+# Fireside Stack
 
-A local HTTP and WebSocket gateway that exposes common open AI interfaces for public-deliberation software (transcribing live and recorded group discussions, separating speakers, anonymising personal data, translating utterances, computing embeddings, and running language-model synthesis) so applications can run on hardware an organisation already owns instead of hosted cloud APIs.
+Fireside lets a community run AI for its participation platform on a computer or server it controls. It offers familiar AI interfaces to existing apps. A community can start on a laptop and use a more powerful machine when it needs one.
+
+> Set up Fireside for our participation site and check that it works.
+
+[Start with your assistant](docs/assistant-install.md) or open the portable Windows app. An assistant with access to the host can use the [installation skill](skills/fireside-setup/SKILL.md) to identify the connection, install the local model and check the result. The operator should not have to identify their operating system, model format or server layout.
+
+**Prototype status.** A separate client completed the Windows setup, local request and undo test. The Pol.is Delphi topic-naming component produced a relevant label. The starter model failed a CONSUL translation prompt. Full platform deployments and production quality remain unverified. Read the [test evidence](docs/evidence.md).
+
+## For developers
+
+### Try a five-person discussion
+
+The town proposes turning a station car park into a garden. Three residents support it. One needs an accessible drop-off. A night-shift worker objects because there is no bus home. The five synthetic turns are in German, Spanish, English, Arabic and Turkish.
+
+From the repository root, use Python 3.11 in a fresh virtual environment. The first run uses a scripted model response in memory. It needs no model weights, API key, account or running server.
+
+```sh
+python -m pip install -r requirements.txt -r requirements-dev.txt
+python -m examples.table
+python -m pytest -q
+```
+
+Look for five source IDs and an empty `errors` list. Run the following negative control to remove the objection deliberately. The gateway still receives valid JSON, but the example reports `missing S5 (oppose)` and exits with code 1.
+
+```sh
+python -m examples.table --drop-objection
+```
+
+### Try your own model
+
+Start a local OpenAI-compatible server with a loaded model and structured JSON output. Replace the model ID and port below with its settings. The demo contacts only the loopback address `127.0.0.1`. Use a server configured for local inference.
+
+```sh
+python -m examples.table --model YOUR_MODEL_ID --port 8080
+```
+
+The model assigns a stance to each source ID. The program copies the original text directly from the [five turns](examples/table.py) and checks each label against a reference kept out of the prompt. A missing, duplicated or misclassified turn fails the check. A server error exits with code 2. There is no fallback to scripted answers.
+
+The scripted run tests the gateway and the checks. The local run evaluates one small case. See the [evidence and limits](docs/evidence.md) before interpreting either result.
+
+## Architecture
 
 The HTTP and WebSocket interface layer is decoupled from model runtimes through engine contracts ([docs/engine-interfaces.md](docs/engine-interfaces.md)). Route modules do not import machine-learning libraries.
 
 ## Current implementation status
 
-> **Verification status:** The gateway code and offline test suite have been executed against the deterministic stand-in engines (Python 3.11, FastAPI 0.128, Starlette 0.50, Pydantic 2.x, httpx 0.28, jsonschema 4.25, tiktoken 0.11, uvicorn 0.31/0.40). Real local model engines beyond the OpenAI-compatible HTTP chat forwarder have not been integrated or benchmarked yet. Example model names and token counts in this document are illustrative.
+The core gateway runs independently of the assistant and installer. Its routes are tested offline. The starter installer enables chat and compatible text routes. Other engines require separate configuration.
 
 ### Implemented now
 
@@ -14,19 +54,22 @@ The HTTP and WebSocket interface layer is decoupled from model runtimes through 
 - **Real HTTP forwarding engine (chat only):** `OpenAICompatibleChatEngine` (`FS_CHAT_ENGINE=upstream`) forwards `POST /v1/chat/completions`, `GET /v1/models`, and translated `POST /v1/responses`, `POST /v1/messages`, `POST /api/chat`, and `GET /api/tags` calls to a local OpenAI-compatible server (`llama-server` or LM Studio), with `trust_env=False` so environment or system proxies never receive prompts.
 - **Deterministic fake engines (development and tests):** Selectable per job (`FS_*_ENGINE=fake` or `FS_ENGINES=fake` for the six core jobs). Fake engines are never the default: every job defaults to `none` (`not configured`), and `GET /status` reports `"fake engine"` plainly whenever a fake engine is active.
 
-### Implemented with fake engines only (real model engines not built yet)
+### Optional local adapters in the source build
 
-- Embeddings (`llama-server --embedding` / ONNX Runtime)
-- Finished recording transcription and speaker separation (`sherpa-onnx` / `whisper.cpp` / `pyannote` / `Nemotron-3-Diarization`)
+These experimental CPU engines need additional Python packages and operator-provided model files. They are disabled by default. Models load from disk during warm-up.
+
+- Embeddings use <code>FS_EMBEDDINGS_ENGINE=local</code> and <code>FS_EMBED_MODEL_DIR</code> with sentence-transformers, torch and local safetensors weights.
+- Recorded speech uses <code>FS_TRANSCRIPTION_ENGINE=whisper</code> and <code>FS_WHISPER_DIR</code> with faster-whisper and NumPy. Use 16-bit mono or stereo PCM WAV, 8 to 48 kHz, at most one hour. Optional sherpa-onnx clustering uses both <code>FS_SPEAKER_SEGMENTATION</code> and <code>FS_SPEAKER_EMBEDDING</code> files. Only automatic speaker counts and a single language hint are supported.
+- Personal data detection uses <code>FS_PII_ENGINE=gliner</code> and <code>FS_GLINER_DIR</code> with GLiNER and torch. Validate it for your context. Do not rely on it as the sole privacy control.
+
+### Test engines only
+
 - Live speech transcription and live speaker separation (`sherpa-onnx` streaming + offline second pass / `NeMo-Speech.cpp`)
-- Personal data detection (Presidio rules + ONNX token classifiers)
 - Dedicated translation and offline language detection (`llama-server` translation models + `lingua`)
 - Image generation (workstation tier; unconfigured by default and answers HTTP 501)
 
 ### Not built
 
-- Real local model adapters beyond the OpenAI-compatible HTTP chat forwarder
-- Automated model downloader or cache verifier
 - Benchmarks or accuracy measurements on real audio or transcripts
 - Multi-process job store (in-memory worker queue assumes a single gateway process)
 - Text sentiment analysis, key-phrase extraction, entity linking, or web-search grounding
@@ -247,7 +290,7 @@ Synchronous multipart endpoint (`POST /v1/audio/transcriptions`) implementing a 
 - `min_speakers`, `max_speakers`: optional positive integer speaker bounds (require `diarize=true`).
 - `display_name`: optional short label (up to 120 characters; rejected if longer) accepted only on `/v1/audio/transcription-jobs`.
 
-Unknown form fields (such as `model`, `prompt`, or `temperature`), repeated single fields (including repeated `file`), file uploads under text field names, and incompatible combinations (`diarize=true` or `timestamp_granularities[]` with `response_format` set to `json` or `text`, or `min_speakers`/`max_speakers` without `diarize=true`) return HTTP `400`. In `verbose_json` responses, the emitted fields are `task`, `language`, `duration`, `text`, optional `model`, `segments` (always included in `verbose_json`, each with `id`, `start`, `end`, `text`, and optional `speaker`, `language`, `confidence`), optional `words`, and optional `speakers`.
+Clients may supply a printable model name. The configured speech engine handles all requests. Unknown form fields (such as prompt or temperature), repeated single fields (including repeated `file`), file uploads under text field names, and incompatible combinations (`diarize=true` or `timestamp_granularities[]` with `response_format` set to `json` or `text`, or `min_speakers`/`max_speakers` without `diarize=true`) return HTTP `400`. In `verbose_json` responses, the emitted fields are `task`, `language`, `duration`, `text`, optional `model`, `segments` (always included in `verbose_json`, each with `id`, `start`, `end`, `text`, and optional `speaker`, `language`, `confidence`), optional `words`, and optional `speakers`.
 
 Upload byte limits are enforced on `Content-Length` (rejecting oversize headers before parsing) and while streaming the multipart body (stopping after spooling at most the configured limit). On synchronous calls, the deadline covers both upload parsing and transcription. Both HTTP `413` (exceeding `FS_TRANSCRIPTION_SYNC_MAX_BYTES`) and HTTP `504` (exceeding `FS_TRANSCRIPTION_SYNC_DEADLINE_S`) include a message directing callers to the asynchronous job endpoints:
 
@@ -528,7 +571,7 @@ Translates non-streaming Ollama chat requests onto the chat completions pipeline
 
 - `GET /api/tags`: returns `{"models": [{"name": "...", "model": "...", "modified_at": "...", "size": 0, "digest": "", "details": {}}]}` in compact JSON listing available local chat models plus configured `FS_LLM_MODEL_ALIASES`.
 - `POST /api/chat`: supports `model` (required), `messages` (roles `system`/`user`/`assistant` with string content; empty `system` messages are dropped and noted in `X-Gateway-Adapted-Params`), `stream` (must be `false` or omitted), `options` (`temperature`, `top_p`, `num_predict` -> `max_tokens`, `stop`, `seed`; other `options.*` keys dropped and noted), `format` (`""`, `"json"`, or a JSON Schema object validated strictly offline with one retry), `keep_alive` (dropped and noted), and `think` (effort string forwarded or dropped and noted).
-- **Unsupported features:** Streaming (`stream: true`), `tools`, `images`, and unknown top-level fields return HTTP `400` in flat `{"error": "...", "code": "..."}` format (parsed by `ollama.ResponseError`).
+- **Unsupported features:** Streaming, non-empty tool lists, image inputs, and unknown top-level fields return HTTP `400` in flat `{"error": "...", "code": "..."}` format (parsed by `ollama.ResponseError`).
 - **Call logging:** Recorded under `job: "ollama"` with `requested_model`, serving `model`, and `aliased`.
 
 ## Parameter adaptations
@@ -556,10 +599,10 @@ All configuration is supplied through `FS_*` environment variables (empty values
 |---|---|---|
 | `FS_ENGINES` | `none` | Group selector for the six core jobs (`none` or `fake`). Never enables `images`. |
 | `FS_CHAT_ENGINE` | inherits `FS_ENGINES` | Chat engine: `none`, `upstream`, or `fake`. |
-| `FS_EMBEDDINGS_ENGINE` | inherits `FS_ENGINES` | Embeddings engine: `none` or `fake`. |
-| `FS_TRANSCRIPTION_ENGINE` | inherits `FS_ENGINES` | Batch/sync audio transcription engine: `none` or `fake`. |
+| `FS_EMBEDDINGS_ENGINE` | inherits `FS_ENGINES` | Embeddings engine accepts `none`, `fake` or `local`. |
+| `FS_TRANSCRIPTION_ENGINE` | inherits `FS_ENGINES` | Batch/sync audio transcription engine accepts `none`, `fake` or `whisper`. |
 | `FS_REALTIME_ENGINE` | inherits `FS_ENGINES` | Live WebSocket speech engine: `none` or `fake`. |
-| `FS_PII_ENGINE` | inherits `FS_ENGINES` | Personal data engine: `none` or `fake`. |
+| `FS_PII_ENGINE` | inherits `FS_ENGINES` | Personal data engine accepts `none`, `fake` or `gliner`. |
 | `FS_TRANSLATION_ENGINE` | inherits `FS_ENGINES` | Translation engine: `none` or `fake`. |
 | `FS_IMAGES_ENGINE` | `none` | Image generation engine: `none` or `fake`. |
 | `FS_LLM_BASE` | `http://127.0.0.1:8080/v1` | Base URL of the upstream OpenAI-compatible server when `FS_CHAT_ENGINE=upstream`. |

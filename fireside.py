@@ -1,0 +1,258 @@
+"""Assistant entry point. All public commands print one credential-free JSON object."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import time
+
+import httpx
+import psutil
+
+from setup_app.bundle import export_bundle
+from setup_app.connectors import PROFILES, check
+from setup_app.plan import SetupError, atomic, digest, ensure_private, inspect_app, read
+from setup_app.runtime import Session, headers
+
+
+def home():
+    if os.name == "nt":
+        return Path(os.environ["LOCALAPPDATA"]) / "Fireside"
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/Fireside"
+    return Path.home() / ".local/share/fireside"
+
+
+def working(root):
+    return home() / "apps" / digest(os.fsencode(os.path.normcase(str(root))))[:20]
+
+
+def save(path, data):
+    atomic(path, json.dumps(data).encode())
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def running(record):
+    try:
+        proc = psutil.Process(record["pid"])
+        return abs(proc.create_time() - record["created"]) < 0.1 and proc.is_running()
+    except (psutil.Error, KeyError):
+        return False
+
+
+@contextlib.contextmanager
+def locked(folder):
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = folder / "operation.lock"
+    with file.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise SetupError("Another setup is running for this app.") from exc
+        yield
+
+
+def serve(root, profile, nonce, port):
+    """Owned background worker. It never writes application configuration."""
+    folder = working(root)
+    job = folder / (nonce + ".json")
+    stop = folder / (nonce + ".stop")
+    session = Session(folder, cache=home() / "models")
+    try:
+        # Installation downloads happen before spawning. No network fallback on restart.
+        session.start(port=port)
+        check(session, PROFILES[profile])
+        save(job, dict(pid=os.getpid(), created=psutil.Process().create_time(), base=session.base,
+                       nonce=nonce, profile=profile, offset=(folder / "data/calls.jsonl").stat().st_size))
+        while not stop.exists() and session.thread.is_alive() and session.process.poll() is None:
+            time.sleep(0.35)
+    except Exception:
+        save(job, {"error": "The private model or gateway failed its startup check."})
+        return 1
+    finally:
+        session.close()
+        stop.unlink(missing_ok=True)
+    return 0
+
+
+def spawn(root, profile, port=0):
+    from setup_app.runtime import acquire, native_runtime, MODEL
+    import threading
+    folder = working(root)
+    cache = home() / "models"
+    cache.mkdir(mode=0o700, exist_ok=True, parents=True)
+    for asset in (native_runtime(), MODEL):
+        acquire(cache, asset, True, lambda _: None, threading.Event())
+    nonce = secrets.token_hex(16)
+    args = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        args.append(str(Path(__file__).resolve()))
+    args.extend(["_serve", str(root), "--profile", profile, "--nonce", nonce, "--port", str(port)])
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1", PYTHONDONTWRITEBYTECODE="1")
+    opts = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(args, cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **opts)
+    job = folder / (nonce + ".json")
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline and proc.poll() is None:
+        if job.exists():
+            result = load(job)
+            if result.get("error"):
+                raise SetupError(result["error"])
+            return result
+        time.sleep(0.25)
+    (folder / (nonce + ".stop")).touch()
+    raise SetupError("Could not start Fireside. Check available memory and whether the local port is free.")
+
+
+def stop_worker(folder, record):
+    if running(record):
+        (folder / (record["nonce"] + ".stop")).touch()
+        end = time.monotonic() + 12
+        while running(record) and time.monotonic() < end:
+            time.sleep(0.2)
+        if running(record):
+            raise SetupError("Stop requested. Check status and retry before changing the configuration.")
+
+
+def state(root, folder, receipt):
+    live, observed = False, False
+    if running(receipt):
+        key = (folder / "gateway.key").read_text(encoding="ascii")
+        try:
+            with httpx.Client(timeout=4, trust_env=False, headers=headers(key)) as c:
+                result = c.get(receipt["base"] + "/status").raise_for_status().json()
+                live = result["jobs"]["chat"]["available"] is True
+        except (httpx.HTTPError, KeyError, ValueError):
+            pass
+    with (folder / "data/calls.jsonl").open("rb") as f:
+        f.seek(receipt["offset"])
+        for line in f:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if (entry.get("job") in {"chat", "responses", "anthropic_messages", "ollama"}
+                    and entry.get("outcome") == "ok" and entry.get("status_code") == 200):
+                observed = True
+                break
+    return dict(gateway_ready=live, client_call_observed=observed,
+                configuration_unchanged=digest(read(root, receipt["file"])) == receipt["after"],
+                next_step="Confirm the result in the app." if observed else
+                "Reload the app and try a fictional example through its own AI feature.")
+
+
+def apply_local(plan, folder):
+    ensure_private(plan.root, plan.file)
+    current = spawn(plan.root, plan.profile)
+    try:
+        key = (folder / "gateway.key").read_text(encoding="ascii")
+        replacement = plan.replacement(current["base"], key)
+        current.update(file=plan.file, after=digest(replacement), before=digest(plan.before))
+        # Persist a recovery record before touching the app. No credential appears in stdout.
+        atomic(folder / "original", plan.before)
+        save(folder / "receipt.json", current)
+        atomic(plan.root / plan.file, replacement, plan.before)
+    except BaseException:
+        stop_worker(folder, current)
+        raise
+    return state(plan.root, folder, current)
+
+
+def restore(root, folder, receipt):
+    target = receipt["file"]
+    now = read(root, target)
+    before = (folder / "original").read_bytes()
+    if digest(before) != receipt["before"] or digest(now) not in (receipt["before"], receipt["after"]):
+        raise SetupError("The settings changed since installation. I kept the backup and left your edits intact.")
+    if now != before:
+        atomic(root / target, before, now)
+    stop_worker(folder, receipt)
+    for name in ("receipt.json", "original", "gateway.key", receipt["nonce"] + ".json"):
+        (folder / name).unlink(missing_ok=True)
+    return {"restored": True, "next_step": "Reload the app to use its previous settings."}
+
+
+def command(args):
+    root = Path(args.application).expanduser().resolve()
+    folder = working(root)
+    receipt = folder / "receipt.json"
+    if args.action == "_serve":
+        if not args.nonce or not args.profile or len(args.nonce) != 32 or not all(c in "0123456789abcdef" for c in args.nonce):
+            raise SetupError("Invalid launch.")
+        return serve(root, args.profile, args.nonce, args.port)
+    if args.action in ("status", "plan"):
+        if receipt.exists():
+            return state(root, folder, load(receipt))
+        if args.action == "status":
+            return {"installed": False}
+        return inspect_app(root).public()
+    if home().resolve().is_relative_to(root):
+        raise SetupError("Select the specific application directory, not the entire user account.")
+    with locked(folder):
+        if receipt.exists():
+            record = load(receipt)
+            if args.action == "undo":
+                return restore(root, folder, record)
+            if args.action == "start" and not running(record):
+                if digest(read(root, record["file"])) != record["after"]:
+                    raise SetupError("Settings changed. Review them before restarting.")
+                new = spawn(root, record["profile"], int(record["base"].rsplit(":", 1)[1]))
+                record.update(new)
+                save(receipt, record)
+            return state(root, folder, record)
+        if args.action != "install":
+            raise SetupError("No desktop installation found for this app.")
+        plan = inspect_app(root)
+        if args.approve != plan.fingerprint:
+            raise SetupError("Review the current plan before installing. The app may have changed.")
+        if plan.compose:
+            bundle = folder / "fireside-server.zip"
+            export_bundle(plan.profile, bundle, plan=plan)
+            return dict(prepared=str(bundle), app_changed=False, next_step="Run the reviewed bundle on the app host.")
+        return apply_local(plan, folder)
+
+
+def main():
+    if os.name != "nt":
+        os.umask(0o077)
+    if len(sys.argv) == 1 and os.name == "nt":
+        from setup_app.desktop import show
+        show(command)
+        return 0
+    parser = argparse.ArgumentParser(description="Manage local AI for a selected application.")
+    parser.add_argument("action", choices=["plan", "install", "status", "start", "undo", "_serve"])
+    parser.add_argument("application")
+    parser.add_argument("--approve")
+    parser.add_argument("--profile", choices=list(PROFILES), help=argparse.SUPPRESS)
+    parser.add_argument("--nonce", help=argparse.SUPPRESS)
+    parser.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        result = command(args)
+        if isinstance(result, int):
+            return result
+        print(json.dumps(result))
+        return 0
+    except Exception as exc:
+        error = str(exc) if isinstance(exc, SetupError) else "Setup could not complete. Check local access and available storage."
+        print(json.dumps({"error": error, "category": type(exc).__name__}))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

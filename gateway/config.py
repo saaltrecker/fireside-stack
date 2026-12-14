@@ -127,12 +127,19 @@ class Settings(BaseModel):
 
     # Engine selection per job. Default is "none" so fake results are never served silently.
     chat_engine: EngineChoice = "none"
-    embeddings_engine: SimpleEngineChoice = "none"
-    transcription_engine: SimpleEngineChoice = "none"
+    embeddings_engine: Literal["none", "fake", "local"] = "none"
+    transcription_engine: Literal["none", "fake", "whisper"] = "none"
     realtime_engine: SimpleEngineChoice = "none"
-    pii_engine: SimpleEngineChoice = "none"
+    pii_engine: Literal["none", "fake", "gliner"] = "none"
     translation_engine: SimpleEngineChoice = "none"
     images_engine: SimpleEngineChoice = "none"
+
+    embed_model_dir: str = ""
+    whisper_dir: str = ""
+    speaker_segmentation: str = ""
+    speaker_embedding: str = ""
+    gliner_dir: str = ""
+    cpu_threads: int = Field(default=2, ge=1, le=128)
 
     # Upstream OpenAI-compatible server for chat_engine="upstream" (llama-server or LM Studio).
     llm_base: str = "http://127.0.0.1:8080/v1"
@@ -201,6 +208,14 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def _validate_relationships(self) -> "Settings":
+        if self.embeddings_engine == "local" and not self.embed_model_dir:
+            raise ValueError("Local embeddings need FS_EMBED_MODEL_DIR")
+        if self.transcription_engine == "whisper" and not self.whisper_dir:
+            raise ValueError("Whisper needs FS_WHISPER_DIR")
+        if bool(self.speaker_segmentation) != bool(self.speaker_embedding):
+            raise ValueError("Provide both speaker ONNX files or neither")
+        if self.pii_engine == "gliner" and not self.gliner_dir:
+            raise ValueError("GLiNER needs FS_GLINER_DIR")
         if self.api_key and not self.api_key.isascii():
             raise ValueError("api_key (FS_API_KEY) must contain ASCII characters only")
         if self.pii_chunk_overlap_chars >= self.pii_chunk_chars:
@@ -251,6 +266,12 @@ class Settings(BaseModel):
             translation_engine=_job_choice("FS_TRANSLATION_ENGINE", default_group),  # type: ignore[arg-type]
             # Image generation stays unconfigured unless explicitly enabled.
             images_engine=_job_choice("FS_IMAGES_ENGINE", "none"),  # type: ignore[arg-type]
+            embed_model_dir=_env_str("FS_EMBED_MODEL_DIR", ""),
+            whisper_dir=_env_str("FS_WHISPER_DIR", ""),
+            speaker_segmentation=_env_str("FS_SPEAKER_SEGMENTATION", ""),
+            speaker_embedding=_env_str("FS_SPEAKER_EMBEDDING", ""),
+            gliner_dir=_env_str("FS_GLINER_DIR", ""),
+            cpu_threads=_env_int("FS_CPU_THREADS", 2),
             llm_base=_env_str("FS_LLM_BASE", "http://127.0.0.1:8080/v1"),
             llm_model=_env_str("FS_LLM_MODEL", ""),
             llm_api_key=_env_str("FS_LLM_API_KEY", ""),

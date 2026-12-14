@@ -1,6 +1,10 @@
-# Low-Memory Local AI Integration Test Plan: Consul Democracy and Pol.is
+# Developer test plan for CONSUL Democracy and Pol.is
+
+For installation see [assistant setup](assistant-install.md). This is an isolated development lab plan. Use no real keys or participant data. The installer uses a private network and publishes no ports. See [current evidence](evidence.md) for completed tests.
 
 This runbook describes how to verify that the built-in AI features of **Consul Democracy** (upstream tag `2.6.1`) and **Pol.is** (upstream branch `edge`) run against a local language model served through the `fireside-stack` gateway on a memory-constrained laptop, using configuration changes only wherever possible.
+
+Examples assume sibling checkouts in `$HOME/dev`. Adjust the paths for your machine.
 
 ## 1. Verification boundary (what is verified vs. pending)
 
@@ -8,7 +12,7 @@ This runbook describes how to verify that the built-in AI features of **Consul D
 - **Verified by reading upstream source code and pinned SDKs:** Every route, environment variable, secret key, model name, wire payload, and container definition referenced below was verified directly in:
   - Consul Democracy `2.6.1` (`0f268cbe6c1253fc13f4f2fc0613f032e8a502a5`, cloned at `$HOME/dev/consul-upstream`) and its pinned `ruby_llm` `1.9.2` (`bf218bd9`) and `pexels` `0.5.0`.
   - Pol.is `edge` (`06ac418fba9a9a6e3752bce70d11e53405c32ec2`, cloned at `$HOME/dev/polis-upstream`) and its pinned `openai` `4.104.0`, `@anthropic-ai/sdk` `0.110.0`, `ollama` `0.6.1`, and Rust crate `queue-rs/polis-topic-names`.
-- **Not yet run (the purpose of this plan):** Neither Docker stack, nor the live gateway, nor a real local model server (`llama-server` / LM Studio) has been booted end-to-end yet. Expected RAM figures and build times below are **estimates** (except Consul's ~16-minute initial Docker build time, noted from an earlier build on this machine).
+- **Not yet run (the purpose of this plan):** Both full Docker stacks still need end-to-end verification. Expected RAM figures and build times below are **estimates** (except Consul's ~16-minute initial Docker build time, noted from an earlier build on this machine).
 
 ---
 
@@ -35,7 +39,7 @@ Run either `llama-server` (default `http://127.0.0.1:8080/v1`) or LM Studio's lo
 
 Docker containers reach the host gateway via `http://host.docker.internal:8100`. Because containers connect from the Docker virtual bridge rather than host `127.0.0.1`, `uvicorn` must bind `0.0.0.0` (or the Docker bridge IP). **Set `FS_API_KEY` whenever binding `0.0.0.0`** so the port is not left unauthenticated on your LAN, and configure the same token as the platform's dummy API key (`openai_api_key`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
 
-> **Note for Pol.is Ollama topic naming (`POST /api/chat`, `GET /api/tags`):** `delphi/umap_narrative/llm_factory_constructor/model_provider.py` calls `ollama.Client(host=...)` without an `Authorization` header. During Suite B Phase 2 (`delphi`), either leave `FS_API_KEY` unset while firewalling port `8100` to host + Docker bridge only, or bind `--host` strictly to the Docker host-gateway interface rather than a LAN interface.
+The Delphi Python client in ollama-python 0.6.1 reads OLLAMA_API_KEY for bearer authentication. Set it in the worker environment. The separate shell downloader does not send this key. Skip that script for a preloaded gateway. Keep authentication enabled.
 
 **PowerShell (Windows host, from `$HOME/dev/fireside-stack`):**
 
@@ -44,7 +48,7 @@ $env:FS_CHAT_ENGINE = "upstream"
 $env:FS_LLM_BASE = "http://127.0.0.1:8080/v1"          # or http://127.0.0.1:1234/v1 for LM Studio
 $env:FS_LLM_MODEL = "<LOCAL_MODEL_ID>"
 $env:FS_LLM_MODEL_ALIASES = "gpt-4o=*,gpt-4o-mini=*,claude-opus-4-8=*,claude-sonnet-5=*,claude-haiku-5-5=*,llama3.1:8b=*,llama3=*"
-$env:FS_API_KEY = "local-test-key"                    # omit only for Suite B2 Ollama if bound to Docker bridge
+$env:FS_API_KEY = "local-test-key"
 $env:FS_LOG_PATH = ".\data\platform-tests-calls.jsonl"
 $env:FS_CHAT_DEADLINE_S = "180"
 
@@ -96,7 +100,7 @@ Repository: `$HOME/dev/consul-upstream` (tag `2.6.1`, commit `0f268cbe`).
 Verified in `consul-upstream` + `ruby_llm` `1.9.2`:
 - `app/components/admin/settings/llm_configuration_tab_component.rb:18-25` populates the Admin UI **Model** dropdown from `RubyLLM.models.by_provider(provider.downcase.to_sym)` without ever calling `RubyLLM.models.refresh!`.
 - In `ruby_llm` `1.9.2`'s bundled `lib/ruby_llm/models.json`, `openai` lists **120** models (including `gpt-4o` and `gpt-4o-mini`), whereas `ollama` lists **0** models (`[]`). Choosing `Ollama` in Admin leaves the Model dropdown empty.
-- Using provider `OpenAI` with `openai_api_base: "http://host.docker.internal:8100/v1"` and selecting `gpt-4o` (or `gpt-4o-mini`) in Admin works **100% settings-only through the stock UI** via `FS_LLM_MODEL_ALIASES`.
+- Using provider `OpenAI` with `openai_api_base: "http://host.docker.internal:8100/v1"` and selecting `gpt-4o` (or `gpt-4o-mini`) in Admin requires changing the server secrets file, restarting Rails and workers, and mapping the model via `FS_LLM_MODEL_ALIASES`.
 
 ### 4.3 Configuration (settings files only, no code changes)
 
@@ -111,9 +115,7 @@ In `$HOME/dev/consul-upstream`:
        openai_api_key: "local-test-key"
        openai_api_base: "http://host.docker.internal:8100/v1"
      ```
-   - Under `apis: &apis`, set `pexels_access_key`:
-     - **Option 1 (full end-to-end UI for AI Image Suggestions):** paste a free Pexels API key (requires outbound HTTPS to `api.pexels.com` for stock photo search; the LLM query-generation step still runs locally).
-     - **Option 2 (fully offline proof of the LLM step only):** set `pexels_access_key: "dummy-offline-key"`. This unlocks the Admin toggle (`llm_configuration_tab_component.rb:42-44`). When triggered, the local LLM call executes first (`image_suggestions/llm/client.rb:19`) and succeeds in `calls.jsonl`, before `Pexels.search` (`line 22`) fails with a Pexels API error.
+   - Leave external image suggestions disabled for an offline test.
    - **Important gotcha in `config/secrets.yml.example`:** The stock `development:` block (lines 29–44) includes `<<: *maps` but omits `<<: *apis` (only `staging`, `preproduction`, and `production` include it). Add `<<: *apis` under `development:`:
      ```yaml
      development:
@@ -144,7 +146,7 @@ Verify Consul is serving on `http://localhost:3000`:
    - **Provider:** `OpenAI`
    - **Model:** `gpt-4o` (or `gpt-4o-mini`)
    - Enable **Use LLM for translations** (`llm.use_llm_for_translations`).
-   - Enable **Use AI image suggestions** (`llm.use_ai_image_suggestions`).
+   - Leave **Use AI image suggestions** disabled.
    - Save.
 4. Ensure at least two languages are enabled under **Admin -> Settings -> Global Settings** (for example `en` and `es` or `de`; `db:dev_seed` enables multiple locales).
 
@@ -162,17 +164,7 @@ Verify Consul is serving on `http://localhost:3000`:
 - **Pass criteria:** Translated fields appear in the target language in Consul; every gateway log line has `outcome: "ok"` and `model: "<LOCAL_MODEL_ID>"`; zero outbound requests to `api.openai.com`.
 - **Fail criteria:** RubyLLM error / HTTP 4xx/5xx in Rails logs; empty or raw-reasoning (`<think>...</think>`) text saved into translated fields; any attempt to contact `api.openai.com`.
 
-#### Test A2: AI Image Suggestions (Budget Investment)
-- **Trigger:**
-  1. Navigate to an open Participatory Budget (`/budgets`) and click **Create a budget investment** (only Budget Investments wire the AI image-suggestion button, `app/components/budgets/investments/form_component.html.erb:41`).
-  2. Fill in a concrete **Title** and **Description** (for example "Protected bike lanes on Main Street").
-  3. Click **Add image**, then click **Suggest an image with AI** (`POST /image_suggestions`).
-- **Evidence to capture:**
-  - Matching entry in `platform-tests-calls.jsonl` with `job: "chat"`, `requested_model: "gpt-4o"` (or `"gpt-4o-mini"`), `model: "<LOCAL_MODEL_ID>"`, `aliased: true`, `outcome: "ok"`, `status_code: 200`.
-  - With a real Pexels key: screenshot of returned stock photo suggestions in the Consul modal.
-  - Offline (dummy Pexels key): `platform-tests-calls.jsonl` confirming the LLM search-query call succeeded (`outcome: "ok"`) + Rails log confirming the failure happened strictly after the LLM step in `ImageSuggestions::Pexels` (`Pexels::APIError`).
-- **Pass criteria:** Gateway logs `outcome: "ok"` for the search-query completion; with a Pexels key, stock photo candidates render in the UI.
-- **Fail criteria:** Toggle remains disabled (indicates `<<: *apis` missing under `development:` or blank `pexels_access_key`); gateway call fails or returns empty text (`empty_completion`).
+Photo suggestions require an external service and are outside the local-only test.
 
 ### 4.6 Teardown before Pol.is
 
@@ -361,7 +353,7 @@ Stop `server` and `oidc-simulator` first if RAM is tight (keep only `postgres` a
 - **Estimated runtime RAM:**
   - Full `run_delphi.py` run (granite embeddings + UMAP + EVoC + topic naming): ~2.0–3.5 GiB peak (bounded by `DELPHI_CONTAINER_MEMORY=4g`).
   - Targeted `topic_naming.py` one-shot call (skipping embeddings/UMAP): ~250–400 MiB.
-- **Note on `FS_API_KEY`:** Remember Section 3.2 — `ollama.Client` in `model_provider.py` does not send an `Authorization` header. Ensure the gateway allows local Docker-bridge access to `/api/tags` and `/api/chat` for this phase.
+- Set OLLAMA_API_KEY to the local gateway key in the Delphi worker environment. Never pass a cloud key to the test gateway.
 - **Do NOT start the `ollama` container.** `delphi` talks directly to `http://host.docker.internal:8100`.
 
 #### Test B2a (full pipeline, lowest container count — no MinIO needed)
@@ -371,23 +363,20 @@ Run `run_delphi.py` as a one-shot container with `DELPHI_SKIP_DATAMAPPLOT=1` (sk
 docker compose --profile postgres --profile local-services `
   -f docker-compose.yml -f docker-compose.dev.yml `
   run --rm --no-deps --entrypoint "" `
+  -e OLLAMA_API_KEY=$env:FS_API_KEY `
   -e DELPHI_SKIP_DATAMAPPLOT=1 `
   -e DELPHI_LOCAL_OUTPUT_CLEANUP=1 `
   delphi bash -c "
     python create_dynamodb_tables.py --endpoint-url http://dynamodb:8000 --region us-east-1 &&
-    ./scripts/setup_ollama.sh &&
     ./run_delphi.py --zid=<ZID> --verbose
   "
 ```
 
-#### Test B2b (ultra-low-RAM isolation of `topic_naming.py` + `setup_ollama.sh`)
-If even 3 GiB for the embedding/UMAP stages is tight, verify the exact upstream `setup_ollama.sh` + `OllamaProvider` + `generate_cluster_topic_labels` code path directly inside the `delphi` container (~300 MiB RAM, no Postgres/DynamoDB needed):
+#### Test B2b with the Delphi topic-naming client
 
-```powershell
-docker compose -f docker-compose.yml -f docker-compose.dev.yml `
-  run --rm --no-deps --entrypoint "" delphi bash -c "
-    ./scripts/setup_ollama.sh &&
-    python -c \"
+Use the installed Delphi Python environment with ollama-python 0.6.1, LLM_PROVIDER set to ollama, OLLAMA_HOST pointing to the private gateway, OLLAMA_MODEL set to llama3.1:8b and OLLAMA_API_KEY supplied through the worker's secret store. From the Delphi directory run the following Python code.
+
+```python
 from umap_narrative.topic_naming import generate_cluster_topic_labels
 origins = {}
 labels = generate_cluster_topic_labels(
@@ -399,20 +388,13 @@ labels = generate_cluster_topic_labels(
     name_topics=True,
     origins=origins,
 )
-print('LABELS:', labels)
-print('ORIGINS:', origins)
-\"
-  "
+assert origins == {0: "model"}
+assert "error_message" not in labels[0].lower()
+assert any(word in labels[0].lower() for word in ("bike", "cycl", "lane"))
+print(labels)
 ```
 
-- **Evidence to capture:**
-  - `setup_ollama.sh` stdout confirming it detected `"name":"llama3.1:8b"` from `GET /api/tags` and skipped `/api/pull`.
-  - `platform-tests-calls.jsonl`:
-    - `job: "ollama"`, `outcome: "ok"`, `status_code: 200`, `sizes.models >= 1` (from `GET /api/tags`, called by `setup_ollama.sh` and `OllamaProvider._validate_connection`).
-    - `job: "ollama"`, `requested_model: "llama3.1:8b"`, `model: "<LOCAL_MODEL_ID>"`, `aliased: true`, `outcome: "ok"`, `status_code: 200` (from `POST /api/chat`).
-  - Printed `LABELS` and `ORIGINS` showing `origins[0] == "model"` (not `"fallback"`).
-- **Pass criteria:** `setup_ollama.sh` exits `0` without calling `/api/pull`; `origins` reports `"model"` (not keyword `"fallback"`); every `/api/chat` and `/api/tags` call logs `outcome: "ok"` in `platform-tests-calls.jsonl`.
-- **Fail criteria:** `setup_ollama.sh` tries to pull from `/api/pull` (404); `OllamaProvider` raises connection/auth error; `origins` reports `"fallback"`.
+Confirm an authenticated POST /api/chat returned HTTP 200 and inspect the label for relevance. The upstream component can put an error message into a label while reporting a model origin. Skip the unauthenticated Ollama model downloader.
 
 ### 5.5 Optional standalone contract check B3: `polis-topic-names` Rust binary (not settings-only in integrated runs)
 
@@ -446,7 +428,7 @@ docker compose --profile postgres --profile local-services `
 | Platform & feature | Why settings-only fails (verified in source) | Smallest change needed |
 |---|---|---|
 | **Consul Democracy `2.6.1` — AI Image Suggestions (photo search offline)** | `ImageSuggestions::Pexels` (`app/lib/image_suggestions/pexels.rb:9-19`, `pexels` `0.5.0`) hardcodes `https://api.pexels.com` with no base-URL setting. The LLM query-generation step runs locally settings-only, but stock-photo retrieval still contacts Pexels unless swapped out. | Add a configurable stock-photo base URL or local photo adapter in `app/lib/image_suggestions/pexels.rb`. |
-| **Consul Democracy `2.6.1` — Choosing `Ollama` in Admin UI** | `app/components/admin/settings/llm_configuration_tab_component.rb:18-25` populates the Model dropdown via `RubyLLM.models.by_provider(:ollama)`, which returns `[]` in `ruby_llm` `1.9.2` because Consul never calls `RubyLLM.models.refresh!`. (Not a blocker overall because `OpenAI` + `openai_api_base` works settings-only.) | Call `RubyLLM.models.refresh!` or allow free-text model input for local providers in `llm_configuration_tab_component.rb`. |
+| **Consul Democracy `2.6.1` — Choosing `Ollama` in Admin UI** | `app/components/admin/settings/llm_configuration_tab_component.rb:18-25` populates the Model dropdown via `RubyLLM.models.by_provider(:ollama)`, which returns `[]` in `ruby_llm` `1.9.2` because Consul never calls `RubyLLM.models.refresh!`. (Not a blocker overall because `OpenAI` + `openai_api_base` requires server configuration.) | Call `RubyLLM.models.refresh!` or allow free-text model input for local providers in `llm_configuration_tab_component.rb`. |
 | **Pol.is `edge` — Narrative Report 4th section (`getTopicsFromRID`)** | `server/src/report_experimental/topics-example/index.ts:56-97` hardcodes `GoogleAIModel(config.geminiApiKey, "gemini-exp-1206")` and `"gemini-1.5-flash-8b"` via `@tevko/sensemaking-tools` with no base-URL override. Leaving `GEMINI_API_KEY` unset causes `handle_GET_topics` to return `[]` cleanly while the other 3 sections succeed. | Replace `GoogleAIModel` with an OpenAI-compatible client (honouring `OPENAI_BASE_URL`) or a configurable base URL in `topics-example/index.ts`. |
 | **Pol.is `edge` — Batch Narrative Reports (`POST /api/v3/delphi/batchReports`)** | `delphi/umap_narrative/801_narrative_report_batch.py:886,1027` and `803_check_batch_status.py:63,92,137` use Anthropic's asynchronous Message Batches API (`/v1/messages/batches`) rather than `/v1/messages`, and `docker-compose.yml:163-200` does not forward `ANTHROPIC_BASE_URL` into the `delphi` container. | Forward `ANTHROPIC_BASE_URL` to `delphi` in `docker-compose.yml` and either implement minimal `/v1/messages/batches` endpoints in the gateway or add a synchronous local-client mode in `801_narrative_report_batch.py`. |
 | **Pol.is `edge` — New Rust Topic Namer (`queue-rs/polis-topic-names`) in integrated runs** | `namer.rs:12-37,89-96` restricts provider to `Anthropic` or `Bedrock` and model to `claude-haiku-5-5` / `claude-sonnet-5-5`; `client.rs:33,48-50` hardcodes `https://api.anthropic.com/v1`; `main.rs:17,54,125-127` reads `--api-base` only from CLI args (never an env var), and `delphi/umap_narrative/topic_namer.py:374` never passes `--api-base`. Also enforces a USD cost cap (`DELPHI_NAMING_RUN_MAX_USD`) and `anthropic-version: 2026-10-21`. | Read an optional `DELPHI_NAMING_API_BASE` (or `ANTHROPIC_BASE_URL`) env var in `queue-rs/polis-topic-names/src/main.rs:110-127` and forward it to `delphi` / `delphi-shadow` in `docker-compose.yml` (~5 lines of Rust, reusing `claude-haiku-5-5` via gateway alias). For arbitrary local model IDs without USD caps, add a local provider variant in `namer.rs`, `client.rs`, `prompt.rs`, `topic_namer.py`, and `queue-rs/src/shadow/plan.rs`. |

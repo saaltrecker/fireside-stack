@@ -6,15 +6,15 @@ services:
     environment:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: fireside
-    ports: ["5440:5432"]
+    ports: ["127.0.0.1:5440:5432"]
     volumes: ["db:/var/lib/postgresql/data"]
   queue:
     image: redis:7-alpine
-    ports: ["6390:6379"]
+    ports: ["127.0.0.1:6390:6379"]
   files:
     image: mcr.microsoft.com/azure-storage/azurite     # open-source emulator of Azure Blob Storage
     command: azurite-blob --blobHost 0.0.0.0 --loose
-    ports: ["10010:10000"]
+    ports: ["127.0.0.1:10010:10000"]
     volumes: ["files:/data"]
 volumes:
   db:

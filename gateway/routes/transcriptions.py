@@ -63,6 +63,7 @@ from gateway.runtime import (
     effective_deadline,
     mark_call_logged,
     run_with_deadline,
+    validate_model_name,
 )
 
 router = APIRouter(dependencies=[Depends(require_auth)])
@@ -73,6 +74,7 @@ VALID_GRANULARITIES: frozenset[str] = frozenset({"segment", "word"})
 KNOWN_FORM_FIELDS: frozenset[str] = frozenset(
     {
         "file",
+        "model",
         "language",
         "candidate_languages",
         "phrase_list",
@@ -376,7 +378,7 @@ def _parse_form_options(
         if key != "file" and not isinstance(val, str):
             raise InvalidRequestError(f"Form field '{key}' must be a text field, not a file upload.")
 
-    for single_field in ("file", "language", "diarize", "min_speakers", "max_speakers", "response_format", "display_name"):
+    for single_field in ("file", "model", "language", "diarize", "min_speakers", "max_speakers", "response_format", "display_name"):
         vals = form.getlist(single_field)
         if len(vals) > 1:
             raise InvalidRequestError(
@@ -384,6 +386,8 @@ def _parse_form_options(
                 code="duplicate_field",
             )
 
+    # OpenAI clients require a model name. The single configured local speech engine serves it.
+    validate_model_name(form.get("model"))
     raw_lang = form.get("language")
     if isinstance(raw_lang, str):
         _validate_form_utf8(raw_lang, "language")

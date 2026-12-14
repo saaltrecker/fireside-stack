@@ -277,6 +277,16 @@ class EngineRegistry:
         if settings.images_engine == "fake":
             engines["images"] = FakeImageEngine()
 
+        if settings.pii_engine == "gliner":
+            from gateway.engines.local import LocalPII
+            engines["pii"] = LocalPII(settings.gliner_dir, settings.cpu_threads)
+        if settings.embeddings_engine == "local":
+            from gateway.engines.local import LocalEmbedding
+            engines["embeddings"] = LocalEmbedding(settings.embed_model_dir, settings.cpu_threads)
+        if settings.transcription_engine == "whisper":
+            from gateway.engines.speech import RecordedSpeech
+            engines["transcription"] = RecordedSpeech(settings)
+
         return cls(settings, engines=engines)
 
     def slot(self, job: str) -> JobSlot:

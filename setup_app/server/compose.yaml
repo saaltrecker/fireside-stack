@@ -1,0 +1,33 @@
+name: fireside
+services:
+  fireside:
+    build: .
+    env_file: ./runtime/gateway.env
+    environment:
+      FS_CHAT_ENGINE: upstream
+      FS_LLM_BASE: http://model:8080/v1
+      FS_LLM_MODEL: fireside-local
+      FS_LLM_MODEL_ALIASES: "gpt-4o-mini=*,gpt-4o=*,llama3.1:8b=*,llama3=*,claude-sonnet-4-5=*"
+    depends_on: [model]
+    networks: [clients, inference]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+  model:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: ["--model", "/models/starter.gguf", "--host", "0.0.0.0", "--port", "8080",
+              "--alias", "fireside-local", "--ctx-size", "4096", "--parallel", "1",
+              "--threads", "2", "--reasoning", "off", "--log-disable", "--offline", "--no-webui"]
+    volumes: ["./runtime/starter.gguf:/models/starter.gguf:ro"]
+    networks: [inference]
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+networks:
+  clients:
+    name: fireside_clients
+    internal: true
+  inference:
+    internal: true

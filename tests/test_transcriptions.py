@@ -104,7 +104,7 @@ def test_sync_transcription_formats_validation_and_extensions(tmp_path: Path) ->
         r_json = client.post(
             "/v1/audio/transcriptions",
             files={"file": ("clip.wav", _sample_audio_bytes(1), "audio/wav")},
-            data={"response_format": "json", "language": "en"},
+            data={"response_format": "json", "language": "en", "model": "whisper-1"},
         )
         assert r_json.status_code == 200
         assert set(r_json.json().keys()) == {"text"}
@@ -120,11 +120,11 @@ def test_sync_transcription_formats_validation_and_extensions(tmp_path: Path) ->
         assert r_txt.headers["content-type"].startswith("text/plain")
         assert "Fake transcript" in r_txt.text
 
-        # 4. Unknown form field (e.g. 'model') and incompatible options return 400.
+        # 4. Unknown form fields and incompatible options return 400.
         r_unk = client.post(
             "/v1/audio/transcriptions",
             files={"file": ("clip.wav", _sample_audio_bytes(1), "audio/wav")},
-            data={"model": "whisper-1"},
+            data={"unknown_audio_option": "whisper-1"},
         )
         assert r_unk.status_code == 400
         assert r_unk.json()["error"]["code"] == "unsupported_field"
