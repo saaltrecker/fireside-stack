@@ -1,5 +1,7 @@
 # Developer test plan for CONSUL Democracy and Pol.is
 
+The [browser results and architecture](browser-checks.md) cover the isolated web tests, including deliberAIde. The complete deployment tests below remain open.
+
 For installation see [assistant setup](assistant-install.md). This is an isolated development lab plan. Use no real keys or participant data. The installer uses a private network and publishes no ports. See [current evidence](evidence.md) for completed tests.
 
 This runbook describes how to verify that the built-in AI features of **Consul Democracy** (upstream tag `2.6.1`) and **Pol.is** (upstream branch `edge`) run against a local language model served through the `fireside-stack` gateway on a memory-constrained laptop, using configuration changes only wherever possible.

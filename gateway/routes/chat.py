@@ -24,7 +24,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from gateway.auth import require_auth
+from gateway.auth import require_auth, require_azure_auth
 from gateway.config import Settings
 from gateway.consul_translation import translate_latest_field
 from gateway.engines.base import ChatEngine
@@ -32,6 +32,7 @@ from gateway.errors import (
     DeadlineExceededError,
     GatewayError,
     InvalidRequestError,
+    NotFoundError,
     UpstreamResponseError,
     UpstreamUnavailableError,
 )
@@ -48,6 +49,10 @@ from gateway.runtime import (
 )
 
 router = APIRouter(dependencies=[Depends(require_auth)])
+azure_router = APIRouter(dependencies=[Depends(require_azure_auth)])
+
+_AZURE_DEPLOYMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_AZURE_CHAT_API_VERSIONS = ("2024-10-01-preview", "2024-10-21")
 
 _REASONING_TAGS: tuple[str, ...] = ("think", "thinking", "reasoning", "thought")
 _OPEN_TAG_RE = re.compile(r"<\s*(think|thinking|reasoning|thought)\s*>", re.IGNORECASE)
@@ -782,6 +787,7 @@ async def resolve_chat_model(
     requested_model: str,
     *,
     timeout_s: float,
+    require_exact_alias_target: bool = False,
 ) -> tuple[str, bool]:
     """Resolve a client model name through configured aliases and the chat engine.
 
@@ -793,6 +799,8 @@ async def resolve_chat_model(
         target = settings.llm_model_aliases[requested_model]
         if target and target != "*":
             resolved = await engine.resolve_alias_target(target, timeout_s=timeout_s)
+            if require_exact_alias_target and resolved != target:
+                raise NotFoundError("The configured deployment target is unavailable.", code="DeploymentNotFound")
         else:
             resolved = await engine.resolve_model("", timeout_s=timeout_s)
         return resolved, True
@@ -809,6 +817,7 @@ async def execute_chat_completion(
     deadline_s: float,
     request: Request | None,
     resolution_out: dict[str, Any] | None = None,
+    require_exact_alias_target: bool = False,
 ) -> tuple[dict[str, Any], list[str], int]:
     """Run a non-streaming chat completion with adaptation, reasoning cleanup, and validation retries."""
     validated = _validate_request_body(body)
@@ -825,7 +834,8 @@ async def execute_chat_completion(
         resolution_out["requested_model"] = requested_model
         resolution_out["aliased"] = bool(requested_model and requested_model in settings.llm_model_aliases)
     resolved_model, aliased = await run_with_deadline(
-        resolve_chat_model(engine, settings, requested_model, timeout_s=_remaining()),
+        resolve_chat_model(engine, settings, requested_model, timeout_s=_remaining(),
+                           require_exact_alias_target=require_exact_alias_target),
         deadline_s=_remaining(),
         job="chat",
         request=request,
@@ -1082,6 +1092,23 @@ async def list_models(request: Request) -> JSONResponse:
 
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request) -> Any:
+    return await _chat_completions(request)
+
+
+@azure_router.post("/openai/deployments/{deployment}/chat/completions")
+async def azure_chat_completions(request: Request, deployment: str) -> Any:
+    settings: Settings = request.app.state.settings
+    if not _AZURE_DEPLOYMENT_RE.fullmatch(deployment):
+        raise InvalidRequestError("Invalid deployment name.", code="invalid_deployment")
+    if deployment not in settings.llm_model_aliases:
+        raise NotFoundError("The deployment is not configured.", code="DeploymentNotFound")
+    versions = request.query_params.getlist("api-version")
+    if len(versions) != 1 or versions[0] not in _AZURE_CHAT_API_VERSIONS:
+        raise InvalidRequestError("Supply one supported api-version for Azure chat completions.", code="invalid_api_version")
+    return await _chat_completions(request, deployment=deployment)
+
+
+async def _chat_completions(request: Request, *, deployment: str | None = None) -> Any:
     registry: EngineRegistry = request.app.state.registry
     settings: Settings = request.app.state.settings
     call_logger: CallLogger = request.app.state.call_logger
@@ -1091,6 +1118,10 @@ async def chat_completions(request: Request) -> Any:
     deadline_s = effective_deadline(settings.chat_deadline_s, request)
 
     raw_body = await read_json_body(request)
+    if deployment is not None and isinstance(raw_body, dict):
+        if "model" in raw_body and raw_body["model"] != deployment:
+            raise InvalidRequestError("Field 'model' must match the deployment in the URL.", code="deployment_model_mismatch")
+        raw_body["model"] = deployment
     validated = _validate_request_body(raw_body)
     is_stream = bool(validated.get("stream", False))
     input_chars = sum(len(str(m.get("content", ""))) for m in validated["messages"])
@@ -1111,6 +1142,7 @@ async def chat_completions(request: Request) -> Any:
                 deadline_s=deadline_s,
                 request=request,
                 resolution_out=resolution,
+                require_exact_alias_target=deployment is not None,
             )
         except GatewayError as exc:
             outcome = "timeout" if exc.status_code == 504 else ("cancelled" if exc.status_code == 499 else "error")
@@ -1184,7 +1216,8 @@ async def chat_completions(request: Request) -> Any:
     aliased = bool(requested_model and requested_model in settings.llm_model_aliases)
     try:
         resolved_model, aliased = await run_with_deadline(
-            resolve_chat_model(engine, settings, requested_model, timeout_s=_remaining()),
+            resolve_chat_model(engine, settings, requested_model, timeout_s=_remaining(),
+                               require_exact_alias_target=deployment is not None),
             deadline_s=_remaining(),
             job="chat",
             request=request,

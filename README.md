@@ -6,7 +6,7 @@ Fireside lets a community run AI for its participation platform on a computer or
 
 [Start with your assistant](docs/assistant-install.md) or open the desktop preview for your computer. An assistant with access to the host can use the [installation skill](skills/fireside-setup/SKILL.md) to identify the connection, install the local model and check the result. The operator should not have to identify their operating system, model format or server layout.
 
-**Prototype status.** A separate client completed setup, six fictional proposal labels, authenticated local inference, restart and undo on Windows ARM64 and Ubuntu ARM64 under WSL. Native Mac testing is pending. The Pol.is Delphi topic-naming component produced a relevant label. A CONSUL translation adapter improved the results, with remaining errors in precision. Full platform deployments and production quality remain unverified. Read the [test evidence](docs/evidence.md).
+**Prototype status.** We tested [three browser workflows](docs/browser-checks.md) on fictional data. CONSUL displayed the Spanish proposal. Pol.is lost a topic in a combined label and deliberAIde misstated a vote. Keep generated text in human review. Full deployments and native Mac tests are pending. A separate client completed setup, six topic checks, authenticated local inference, restart and undo on Windows ARM64 and Ubuntu ARM64 under WSL. See the [test evidence](docs/evidence.md).
 
 ## For developers
 
@@ -110,6 +110,8 @@ FS_ENGINES=fake FS_CHAT_ENGINE=upstream FS_LLM_BASE=http://127.0.0.1:8080/v1 \
 ## Interfaces
 
 ### 1. Language model: `POST /v1/chat/completions` and `GET /v1/models`
+
+For applications using an Azure SDK with a configurable endpoint, see [local deployment chat](docs/browser-checks.md#connecting-an-azure-configurable-chat-client).
 
 OpenAI Chat Completions shape supporting streaming (`stream: true`) and non-streaming calls, `tools` and `tool_choice` (`"auto"`, `"none"`, `"required"`, or a declared function), `response_format` with `json_schema`, and `usage` (`n` must be `1` or omitted).
 

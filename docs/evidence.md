@@ -1,5 +1,7 @@
 # What the prototype demonstrates
 
+The [browser checks](browser-checks.md) cover a CONSUL translation, Pol.is moderator report and deliberAIde discussion summary. They identify the real components, test substitutes and factual failures for each workflow.
+
 The question for a facilitator is whether a group can inspect how a local model represented each person. The [example](../examples/table.py) makes an omission visible even if the answer conforms to the requested JSON schema.
 
 | Check | What a pass establishes | What remains open |

@@ -204,12 +204,14 @@ class ClientDisconnectedError(GatewayError):
 
 
 class UnauthorizedError(GatewayError):
-    def __init__(self, message: str = "Invalid or missing bearer token.", *, style: str = "openai") -> None:
+    def __init__(
+        self, message: str = "Invalid or missing bearer token.", *, style: str = "openai", auth_scheme: str = "Bearer"
+    ) -> None:
         super().__init__(
             message,
             status_code=401,
             code="unauthorized",
             error_type="authentication_error",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": auth_scheme},
             style=style,
         )

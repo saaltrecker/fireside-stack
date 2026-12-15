@@ -53,7 +53,8 @@ _startup_logger = logging.getLogger("fireside.startup")
 
 
 def _job_for_path(path: str) -> str:
-    if path.startswith("/v1/chat") or path == "/v1/models":
+    if (path.startswith("/v1/chat") or path == "/v1/models"
+            or (path.startswith("/openai/deployments/") and path.endswith("/chat/completions"))):
         return "chat"
     if path.startswith("/v1/responses"):
         return "responses"
@@ -291,6 +292,7 @@ def create_app(
     application.include_router(system.public_router)
     application.include_router(system.admin_router)
     application.include_router(chat.router)
+    application.include_router(chat.azure_router)
     application.include_router(responses.router)
     application.include_router(anthropic.router)
     application.include_router(ollama.router)

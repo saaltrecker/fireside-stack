@@ -1,9 +1,9 @@
-"""Optional bearer-token authentication for HTTP and WebSocket endpoints.
+"""Optional API authentication for HTTP and WebSocket endpoints.
 
 Authentication is disabled when ``FS_API_KEY`` is empty (intended for localhost
 or a trusted local network only). When set, all routes except ``/healthz``
-require ``Authorization: Bearer <token>`` checked with constant-time comparison
-(FastAPI's built-in ``/docs``, ``/redoc``, and ``/openapi.json`` are disabled).
+require authentication checked with constant-time comparison. HTTP routes use
+bearer auth unless they declare a protocol-specific API-key header.
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def verify_bearer_header(authorization: str | None, expected_token: str) -> bool
 
 
 def verify_api_key_header(api_key: str | None, expected_token: str) -> bool:
-    """Return True if auth is disabled or an ``x-api-key`` header matches the configured token."""
+    """Return True if auth is disabled or the API-key header matches the configured token."""
     if not expected_token:
         return True
     if not api_key:
@@ -71,6 +71,16 @@ async def require_anthropic_auth(request: Request) -> None:
         "Invalid or missing API key (expected x-api-key or Authorization: Bearer).",
         style=error_style_for_path(request.url.path),
     )
+
+
+async def require_azure_auth(request: Request) -> None:
+    """Accept Azure's API-key header only on the Azure deployment route."""
+    expected: str = request.app.state.settings.api_key
+    if not expected:
+        return
+    keys = request.headers.getlist("api-key")
+    if len(keys) != 1 or not verify_api_key_header(keys[0], expected):
+        raise UnauthorizedError("Invalid or missing api-key header.", auth_scheme="ApiKey")
 
 
 def check_websocket_auth(websocket: WebSocket) -> bool:
