@@ -258,7 +258,14 @@ class OrganiserHub:
             return res
 
         dl_now = host.get("download_mb") or 0
-        if dl_now > 0:
+        seed_cache = self.cfg.get("verified_model_cache")
+        has_local_cache = bool(seed_cache and Path(seed_cache).is_dir() and any(Path(seed_cache).glob("*.gguf")))
+        if dl_now > 0 and has_local_cache:
+            download_note = (
+                f"On a new computer Fireside downloads about {dl_now / 1000:.1f} GB once for the local model and runner. "
+                "Verified copies are already cached on this laptop, so install can reuse them without re-downloading."
+            )
+        elif dl_now > 0:
             download_note = f"About {dl_now / 1000:.1f} GB would be downloaded once for the local model and runner."
         else:
             download_note = (
@@ -588,7 +595,7 @@ class OrganiserHub:
         if cp_disc.returncode != 0:
             raise RuntimeError("Could not read discussion from deliberAIde.")
         disc_env = json.loads(cp_disc.stdout)
-        disc = disc_env.get("data", disc_env)
+        disc = disc_env.get("response", {}).get("body", disc_env.get("data", disc_env))
 
         cp_art = self._run(
             [da_exe, "--profile", "local-demo", "--json", "artifacts", "get-artifact",
@@ -598,7 +605,7 @@ class OrganiserHub:
         if cp_art.returncode != 0:
             raise RuntimeError("Could not read recommendation document from deliberAIde.")
         art_env = json.loads(cp_art.stdout)
-        art = art_env.get("data", art_env)
+        art = art_env.get("response", {}).get("body", art_env.get("data", art_env))
 
         cp_segs = self._run(
             [da_exe, "--profile", "local-demo", "--json", "artifacts", "list-artifact-discussion-segments",
@@ -608,7 +615,7 @@ class OrganiserHub:
         if cp_segs.returncode != 0:
             raise RuntimeError("Could not read transcript segments from deliberAIde.")
         segs_env = json.loads(cp_segs.stdout)
-        segs_raw = segs_env.get("data", segs_env)
+        segs_raw = segs_env.get("response", {}).get("body", segs_env.get("data", segs_env))
         items = segs_raw.get("items", segs_raw) if isinstance(segs_raw, dict) else segs_raw
 
         web_base = pcfg["public_url"].rstrip("/")
@@ -960,8 +967,8 @@ class OrganiserHub:
                             "properties": {
                                 "platforms": {
                                     "type": "array",
-                                    "items": {"type": "string", "enum": ["consul", "polis", "deliberaide"]},
-                                    "description": "List of local test platforms to connect.",
+                                    "items": {"type": "string"},
+                                    "description": "List of local test platforms to connect (consul, polis, deliberaide).",
                                 }
                             },
                             "required": ["platforms"],
