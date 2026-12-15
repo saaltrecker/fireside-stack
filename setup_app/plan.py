@@ -109,22 +109,25 @@ class Plan:
         return digest(json.dumps(parts).encode())[:24]
 
     def public(self, cache=None):
-        note = (" Fireside adapts standard English, German and Spanish translation requests. "
-                "Check meaning on fictional proposals before enabling the feature.") if self.profile == "consul" else ""
+        note = (" Check a public proposal in both languages before using translations with residents."
+                if self.profile == "consul" else "")
         if self.compose:
             return dict(action="prepare_private_deployment", application=self.root.name,
                         interface=PROFILES[self.profile].name, services=self.services,
-                        summary="Prepare an isolated gateway for the server running this app. No app changes yet." + note,
+                        summary="This site runs on a server. Check that computer before changing the site." + note,
                         approval=self.fingerprint)
         package = native_runtime()
         missing = [asset for asset in (package, MODEL)
                    if cache is None or not verified(cache / asset.name, asset)]
+        from .preflight import check_host
+        host = check_host(cache, verified_missing_bytes=sum(a.size for a in missing)) if cache is not None else None
         approval = digest(json.dumps([self.fingerprint, package.sha,
                                      [asset.sha for asset in missing]]).encode())[:24]
         return dict(action="connect_local_app", application=self.root.name,
                     interface=PROFILES[self.profile].name, runtime=package.name,
                     download_mb=(sum(asset.size for asset in missing) + 999999) // 1000000,
-                    summary="Install a private test model, test its reply, back up and update the app’s AI settings." + note,
+                    computer=host,
+                    summary="Fireside will save your current settings and connect the app to AI on this computer." + note,
                     approval=approval)
 
     def changes(self, base, key):

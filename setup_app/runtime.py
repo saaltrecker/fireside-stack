@@ -271,17 +271,22 @@ class Session:
                       lambda: self.process.poll() is None)
         auth.unlink(missing_ok=True)
 
-    def start(self, selected=None, port=8100, allow_download=False, *, consul_translation=False):
+    def start(self, selected=None, port=8100, allow_download=False, *, consul_translation=False, backend=None):
         self.socket = bind(port)
         self.base = f"http://{HOST}:{self.socket.getsockname()[1]}"
-        if selected:
+        if backend:
+            backend_url, backend_key, model_name = backend
+            if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{2,5}/v1", str(backend_url)):
+                raise SetupError("Shared local model must listen on this computer only.")
+            self.backend, self.backend_key, self.model = backend_url, backend_key, model_name
+        elif selected:
             model_port, self.model = selected
             if model_port not in (1234, 11434, 8080):
                 raise SetupError("Choose a model discovered on this computer.")
             self.backend, self.backend_key = f"http://{HOST}:{model_port}/v1", ""
         else:
             self.starter(allow_download)
-        self.report("Checking the gateway and model…")
+        self.report("Checking the local service and model…")
         keyfile = self.folder / "gateway.key"
         if not keyfile.exists():
             with keyfile.open("x", encoding="ascii") as f:

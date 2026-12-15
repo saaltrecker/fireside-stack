@@ -1,10 +1,18 @@
 # Ask your assistant to set up Fireside
 
-> Set up Fireside local AI for our participation site. Try a fictional proposal in the app, check the result, and tell me how to undo it.
+> Can we translate proposals on our site with Fireside? Check the computer that runs it. Tell me where the text would go and ask me before changing anything.
 
 Give an assistant with computer or server access the [setup instructions](../skills/fireside-setup/SKILL.md) and this release. It can identify a supported app's connection, select the appropriate runtime and explain the proposed changes. It may ask which site you mean or request access to the machine that runs it. Keep passwords and keys out of chat. If an assistant only has access to a web page, it cannot install software on the server.
 
-You can also open the desktop preview and choose the installed app's folder. The first run downloads about 1.3 GB. Verified files are reused. The small test model can make mistakes. Use invented examples until you have tested your actual features.
+Start by naming the task. You can ask “Show the details” for the measurements. If your assistant cannot use tools, the desktop preview can copy a question for the person who manages the site. Its optional local setup is for someone who knows where the site is installed.
+
+## What to expect
+
+- **A site on this computer.** Fireside checks for enough free memory and storage. It can reuse verified files. Otherwise it will explain the download before asking to connect. A first download takes about 1.3 GB. The computer must stay awake for the feature to work.
+- **A site run by your city.** Your assistant needs access to the computer that runs the site. Opening a page on your laptop does not grant that access. Ask the person who manages the site to run the check there. On a shared or managed computer, follow your organisation's installation rules.
+- **A site run by a provider.** Ask the provider “Can our site use a translation service on a computer we control?” A provider may need to enable that option. Until then the site stays as it is.
+
+If there is too little memory, save your work, close unused apps and ask for another check. Fireside will not close them for you. If the check succeeds, review the proposed change and any interruption before agreeing. Test a public proposal in the site and read the translation before sharing it. Ask “Restore our previous settings” to undo a local connection. Reopen the app afterwards. Settings changed separately inside the site may need to be restored separately.
 
 ## What the assistant can do today
 
@@ -19,6 +27,16 @@ The installer stores its files in your personal application folder. On Windows t
 The local starter fetches [Qwen3.5 2B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/tree/f6d5376be1edb4d416d56da11e5397a961aca8ae) and [llama.cpp b12858](https://github.com/ggml-org/llama.cpp/releases/tag/b12858) over HTTPS. Both files must pass pinned size and SHA-256 checks before use. The model runs offline. The installer does not submit settings to an AI service. Your existing assistant and civic platform have separate privacy settings. Review those before processing participant data. Connections installed with the previous preview keep their original model on restart.
 
 ## For the person maintaining the installation
+
+The optional [assistant connector](../scripts/setup_mcp.py) is a local MCP server. Run it from a trusted checkout on the application host with the project's Python environment. In your assistant's local tool settings use the Python interpreter as the command and pass these arguments separately.
+
+```text
+-B /absolute/path/to/scripts/setup_mcp.py --application /absolute/path/to/installed/app
+```
+
+By default the connector uses the checkout's installer. Append `--installer /absolute/path/to/Fireside` for a trusted matching build. Use the same user account, private model directory and host for both. The assistant can request `check_computer` and `computer_details` without write access. For the source installer the check uses a fresh plan's resource measurements. Older installers may require a second file verification. Free memory is an estimate for a starter and a lightly loaded site. It does not establish capacity for concurrent users.
+
+For changes, require explicit approval for each `connect` call in the assistant. The trusted host must independently run `fireside.py plan APP_DIRECTORY`, review the plan with the operator and pass that exact approval identifier through `FIRESIDE_APPROVED_PLAN` to the connector process. Without a matching grant the connector stays read-only. The assistant cannot specify another app, submit an approval value or run an arbitrary command. Remove the grant after use. Set the tool timeout long enough for local startup and downloads. The Windows test used ten minutes. The generic connector changes the connection file only. Enabling features, restarting the application and testing the feature need separate access. The connector does not expose a general command runner or a remote installer.
 
 The previews are unsigned. Respect your organization's software approval process. To build on the target system, use Python 3.11 with Tk, a fresh environment with `requirements.txt` and PyInstaller 6.22.3, then run `python build_desktop.py`. The command is `build/dist/Fireside.exe` on Windows or `build/dist/Fireside` on Linux and macOS. On macOS, Finder uses `build/desktop/Fireside.app`. No graphical session is needed to run the assistant commands. See the [native checks](desktop-checks.md) for runtime choices and tested configurations. The server bundle needs a Linux host with Python 3.10+ and Docker Compose v2.
 

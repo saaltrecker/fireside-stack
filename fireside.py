@@ -74,22 +74,131 @@ def serve(root, profile, nonce, port, asset):
     job = folder / (nonce + ".json")
     stop = folder / (nonce + ".stop")
     session = Session(folder, cache=home() / "models", asset=asset)
+    shared = active_runtime(asset)
     try:
         # Installation downloads happen before spawning. No network fallback on restart.
-        session.start(port=port, consul_translation=profile == "consul" and asset == MODEL)
+        session.start(port=port, consul_translation=profile == "consul" and asset == MODEL, backend=shared)
         check(session, PROFILES[profile])
         save(job, dict(pid=os.getpid(), created=psutil.Process().create_time(), base=session.base,
-                       nonce=nonce, profile=profile, model_sha=asset.sha,
+                       nonce=nonce, profile=profile, model_sha=asset.sha, shared_backend=bool(shared),
                        offset=(folder / "data/calls.jsonl").stat().st_size))
-        while not stop.exists() and session.thread.is_alive() and session.process.poll() is None:
+        while not stop.exists() and session.thread.is_alive() and (shared is not None or session.process.poll() is None):
             time.sleep(0.35)
     except Exception:
-        save(job, {"error": "The private model or gateway failed its startup check."})
+        save(job, {"error": "Fireside couldn't start on this computer."})
         return 1
     finally:
         session.close()
         stop.unlink(missing_ok=True)
     return 0
+
+
+def runtime_dir():
+    return home() / "runtime"
+
+
+def active_runtime(asset=MODEL):
+    folder = runtime_dir()
+    record_path = folder / "runtime.json"
+    key_path = folder / "runtime.key"
+    if not record_path.is_file() or not key_path.is_file():
+        return None
+    try:
+        record = load(record_path)
+        if not running(record) or record.get("model_sha") != asset.sha:
+            return None
+        key = key_path.read_text(encoding="ascii").strip()
+        with httpx.Client(timeout=3, trust_env=False, headers=headers(key)) as c:
+            if not c.get(record["base"] + "/models").is_success:
+                return None
+        return (record["base"], key, record.get("model") or "fireside-local")
+    except (OSError, ValueError, KeyError, httpx.HTTPError):
+        return None
+
+
+def serve_runtime(nonce, asset):
+    """Shared local model process so multiple apps on one computer share one model in RAM."""
+    folder = runtime_dir()
+    job = folder / (nonce + ".json")
+    stop = folder / (nonce + ".stop")
+    session = Session(folder, cache=home() / "models", asset=asset)
+    try:
+        session.starter(allow_download=False)
+        atomic(folder / "runtime.key", session.backend_key.encode("ascii"))
+        save(job, dict(pid=os.getpid(), created=psutil.Process().create_time(),
+                       base=session.backend, model=session.model, nonce=nonce, model_sha=asset.sha))
+        while not stop.exists() and session.process is not None and session.process.poll() is None:
+            time.sleep(0.35)
+    except Exception:
+        save(job, {"error": "Fireside couldn't start the local model on this computer."})
+        return 1
+    finally:
+        session.close()
+        stop.unlink(missing_ok=True)
+    return 0
+
+
+def start_shared_runtime(*, allow_download=True, asset=MODEL):
+    from setup_app.runtime import acquire, native_runtime
+    import threading
+    folder = runtime_dir()
+    with locked(folder):
+        existing = active_runtime(asset)
+        if existing:
+            rec = load(folder / "runtime.json")
+            return dict(running=True, started_now=False, model=asset.name,
+                        model_dir=str(home() / "models"), pid=rec["pid"])
+        cache = home() / "models"
+        cache.mkdir(mode=0o700, exist_ok=True, parents=True)
+        for package in (native_runtime(), asset):
+            acquire(cache, package, allow_download, lambda _: None, threading.Event())
+        nonce = secrets.token_hex(16)
+        args = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            args.append(str(Path(__file__).resolve()))
+        args.extend(["_runtime_serve", str(folder), "--nonce", nonce, "--model-sha", asset.sha])
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1", PYTHONDONTWRITEBYTECODE="1")
+        opts = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        proc = subprocess.Popen(args, cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **opts)
+        job = folder / (nonce + ".json")
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline and proc.poll() is None:
+            if job.exists():
+                result = load(job)
+                if result.get("error"):
+                    raise SetupError(result["error"])
+                save(folder / "runtime.json", result)
+                job.unlink(missing_ok=True)
+                key = (folder / "runtime.key").read_text(encoding="ascii").strip()
+                with httpx.Client(base_url=result["base"], trust_env=False, headers=headers(key), timeout=90) as c:
+                    resp = c.post("/chat/completions", json={
+                        "model": result["model"],
+                        "messages": [{"role": "user", "content": "Reply with one word: park or bus. Which has wheels?"}],
+                        "max_tokens": 16, "temperature": 0, "stream": False,
+                    }).raise_for_status().json()
+                    reply = resp["choices"][0]["message"]["content"].strip()
+                return dict(running=True, started_now=True, model=asset.name,
+                            model_dir=str(cache), sample_check=reply, pid=result["pid"])
+            time.sleep(0.25)
+        (folder / (nonce + ".stop")).touch()
+        raise SetupError("Could not start Fireside's local model. Check available memory.")
+
+
+def stop_shared_runtime():
+    folder = runtime_dir()
+    if not folder.exists():
+        return {"stopped": True, "was_running": False}
+    with locked(folder):
+        record_path = folder / "runtime.json"
+        was_running = False
+        if record_path.is_file():
+            record = load(record_path)
+            was_running = running(record)
+            stop_worker(folder, record)
+            record_path.unlink(missing_ok=True)
+        (folder / "runtime.key").unlink(missing_ok=True)
+        return {"stopped": True, "was_running": was_running}
 
 
 def spawn(root, profile, port=0, *, allow_download=False, asset=MODEL):
@@ -158,7 +267,7 @@ def state(root, folder, receipt):
     return dict(gateway_ready=live, client_call_observed=observed,
                 configuration_unchanged=digest(read(root, receipt["file"])) == receipt["after"],
                 next_step="Confirm the result in the app." if observed else
-                "Reload the app and try a fictional example through its own AI feature.")
+                "Reopen the site and try the feature with public information.")
 
 
 def apply_local(plan, folder, *, allow_download=False):
@@ -194,6 +303,17 @@ def restore(root, folder, receipt):
 
 
 def command(args):
+    if args.action == "_runtime_serve":
+        if not args.nonce or len(args.nonce) != 32 or not all(c in "0123456789abcdef" for c in args.nonce):
+            raise SetupError("Invalid launch.")
+        return serve_runtime(args.nonce, installed_model({"model_sha": args.model_sha}))
+    if args.action == "runtime-start":
+        return start_shared_runtime(allow_download=True)
+    if args.action == "runtime-stop":
+        return stop_shared_runtime()
+    if args.action == "runtime-status":
+        rt = active_runtime()
+        return {"running": rt is not None, "model": MODEL.name if rt else None}
     root = Path(args.application).expanduser().resolve()
     folder = working(root)
     receipt = folder / "receipt.json"
@@ -245,6 +365,10 @@ def command(args):
             bundle = folder / "fireside-server.zip"
             export_bundle(plan.profile, bundle, plan=plan)
             return dict(prepared=str(bundle), app_changed=False, next_step="Run the reviewed bundle on the app host.")
+        computer = changes.get("computer")
+        if computer is not None and not computer["ready"]:
+            if active_runtime() is None or psutil.virtual_memory().available < 1_500_000_000:
+                raise SetupError(" ".join(computer["issues"]))
         return apply_local(plan, folder, allow_download=changes["download_mb"] > 0)
 
 
@@ -263,8 +387,11 @@ def main():
         show(command)
         return 0
     parser = argparse.ArgumentParser(description="Manage local AI for a selected application.")
-    parser.add_argument("action", choices=["plan", "install", "status", "start", "stop", "undo", "_serve"])
-    parser.add_argument("application")
+    parser.add_argument("action", choices=[
+        "plan", "install", "status", "start", "stop", "undo", "_serve",
+        "runtime-start", "runtime-stop", "runtime-status", "_runtime_serve",
+    ])
+    parser.add_argument("application", nargs="?", default=".")
     parser.add_argument("--approve")
     parser.add_argument("--profile", choices=list(PROFILES), help=argparse.SUPPRESS)
     parser.add_argument("--nonce", help=argparse.SUPPRESS)
