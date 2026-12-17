@@ -33,9 +33,13 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from setup_app.preflight import check_host, guidance
+from setup_app.runtime import MODEL, native_runtime, verified, SetupError
 
 SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-FRESH_INSTALL_MB = 1295
+PRIVACY_NOTE = (
+    "Fireside runs its model on this computer. Your assistant and each site have their own settings. "
+    "Check those before using private discussions."
+)
 
 
 def _now_iso() -> str:
@@ -44,6 +48,11 @@ def _now_iso() -> str:
 
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _connected(state: dict[str, Any], site: str) -> bool:
+    record = state["connected_platforms"].get(site)
+    return bool(record and record.get("bridge_verified", True))
 
 
 def _mem_disk(path: Path) -> dict[str, float]:
@@ -146,7 +155,9 @@ class OrganiserHub:
         }
 
     def _save_state(self, state: dict[str, Any]) -> None:
-        self.state_path.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        temp = self.state_path.with_suffix(".tmp")
+        temp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(temp, self.state_path)
 
     def _audit(self, tool: str, started: float, commands: list[dict[str, Any]], outcome: str, summary: Any) -> None:
         entry = {
@@ -217,8 +228,6 @@ class OrganiserHub:
                 "cmd": display,
                 "returncode": cp.returncode,
                 "duration_s": round(time.monotonic() - t0, 2),
-                "stdout_preview": cp.stdout.strip()[:300],
-                "stderr_preview": cp.stderr.strip()[:200],
             }
         )
         return cp
@@ -241,15 +250,27 @@ class OrganiserHub:
         cmds: list[dict[str, Any]] = []
         state = self._load_state()
         cache = Path(self.cfg["fireside_appdata"]) / "Fireside" / "models"
-        host = check_host(cache)
+        seed = self.cfg.get("verified_model_cache")
+        # A filename alone is not proof of a usable download. Check both the
+        # native runtime and weights, without writing to either cache.
+        missing = fresh_mb = None
+        try:
+            assets = (native_runtime(), MODEL)
+            fresh_mb = (sum(a.size for a in assets) + 999_999) // 1_000_000
+            missing = sum(a.size for a in assets if not verified(cache / a.name, a)
+                          and not (seed and verified(Path(seed) / a.name, a)))
+        except (SetupError, OSError):
+            pass
+        host = check_host(cache, verified_missing_bytes=missing)
         if details:
             res = {
                 "changes_made": "none",
                 "system": host,
-                "fresh_computer_download_mb": FRESH_INSTALL_MB,
+                "fresh_computer_download_mb": fresh_mb,
+                "model": "Qwen3.5 2B",
                 "download_needed_now_mb": host.get("download_mb"),
-                "where_files_stay": str(Path(self.cfg["fireside_appdata"]) / "Fireside"),
-                "where_words_stay": "All text stays on this computer. Nothing is sent to outside AI services.",
+                "where_files_stay": "Your local Fireside folder",
+                "where_words_stay": PRIVACY_NOTE,
                 "fireside_installed": state["fireside_installed"],
                 "bridges_installed": state["bridges_installed"],
                 "connected_platforms": sorted(state["connected_platforms"]),
@@ -258,13 +279,8 @@ class OrganiserHub:
             return res
 
         dl_now = host.get("download_mb") or 0
-        seed_cache = self.cfg.get("verified_model_cache")
-        has_local_cache = bool(seed_cache and Path(seed_cache).is_dir() and any(Path(seed_cache).glob("*.gguf")))
-        if dl_now > 0 and has_local_cache:
-            download_note = (
-                f"On a new computer Fireside downloads about {dl_now / 1000:.1f} GB once for the local model and runner. "
-                "Verified copies are already cached on this laptop, so install can reuse them without re-downloading."
-            )
+        if host.get("download_mb") is None:
+            download_note = "I couldn't check which files this computer needs."
         elif dl_now > 0:
             download_note = f"About {dl_now / 1000:.1f} GB would be downloaded once for the local model and runner."
         else:
@@ -275,21 +291,29 @@ class OrganiserHub:
         result = {
             "changes_made": "none",
             "ready": host["ready"],
-            "memory": "enough" if host["ready"] else "not enough",
-            "storage": "enough" if host["ready"] else "not enough",
+            "model": "Qwen3.5 2B",
+            "memory": self._capacity(host.get("ram_available_gib"), host.get("ram_required_gib")),
+            "storage": self._capacity(host.get("disk_free_gib"), host.get("disk_required_gib")),
             "summary": guidance(host),
             "download": download_note,
-            "where_words_stay": "People's words stay on this computer. Nothing is sent to outside AI services.",
+            "where_words_stay": PRIVACY_NOTE,
             "current_state": {
                 "fireside_installed": state["fireside_installed"],
                 "bridges_installed": state["bridges_installed"],
                 "connected_platforms": sorted(state["connected_platforms"]),
             },
             "details_available": "Ask for technical details to see exact memory, storage, CPU, power, and folder numbers.",
-            "next_step": "Ask permission before installing Fireside local AI on this computer.",
+            "next_step": "Ask permission before installing Fireside on this computer." if host["ready"]
+                         else "Leave settings alone until the computer passes another check.",
         }
         self._audit("check_computer", started, cmds, "ok", {"ready": host["ready"], "download_mb": dl_now})
         return result
+
+    @staticmethod
+    def _capacity(free, needed):
+        if free is None or needed is None:
+            return "unknown"
+        return "enough" if free >= needed else "not enough"
 
     def install_fireside(self) -> dict[str, Any]:
         started = time.monotonic()
@@ -303,29 +327,33 @@ class OrganiserHub:
         seed_cache = self.cfg.get("verified_model_cache")
         if seed_cache and Path(seed_cache).is_dir():
             cache_dir.mkdir(parents=True, exist_ok=True)
-            for item in Path(seed_cache).iterdir():
+            for asset in (native_runtime(), MODEL):
+                item = Path(seed_cache) / asset.name
                 dest = cache_dir / item.name
-                if item.is_file() and not dest.exists():
+                if not dest.exists() and verified(item, asset):
                     try:
                         os.link(item, dest)
                     except OSError:
                         shutil.copy2(item, dest)
+        check = check_host(cache_dir)
+        if not check["ready"]:
+            raise RuntimeError(guidance(check))
         cp = self._run(self._fireside_cmd("runtime-start"), env=env, timeout=480, commands=cmds)
         if cp.returncode != 0:
             self._audit("install_fireside", started, cmds, "error", cp.stdout or cp.stderr)
-            raise RuntimeError(cp.stdout.strip() or cp.stderr.strip() or "Could not start Fireside local AI.")
+            raise RuntimeError(cp.stdout.strip() or cp.stderr.strip() or "Could not start Fireside.")
         data = json.loads(cp.stdout)
         state = self._load_state()
         state["fireside_installed"] = True
         self._save_state(state)
         out = {
             "installed": True,
-            "local_ai_running": data.get("running", True),
+            "fireside_running": data.get("running", True),
             "model": data.get("model"),
             "check_reply": data.get("sample_check", "ok"),
-            "where_files_stay": data.get("model_dir"),
-            "where_words_stay": "All text stays on this computer.",
-            "next_step": "Ask permission to install the platform bridges (deliberAIde, Pol.is, CONSUL, Decidim).",
+            "where_files_stay": "Your local Fireside folder",
+            "where_words_stay": PRIVACY_NOTE,
+            "next_step": "Ask permission to install the agent bridges (deliberAIde, Pol.is, CONSUL Democracy, Decidim).",
         }
         self._audit("install_fireside", started, cmds, "ok", out)
         return out
@@ -334,8 +362,16 @@ class OrganiserHub:
         started = time.monotonic()
         cmds: list[dict[str, Any]] = []
         venv = Path(self.cfg["bridges_venv"])
+        marker = venv / ".fireside-installing"
+        owner = str(self.manifest_path)
         if venv.exists():
-            shutil.rmtree(venv)
+            if self._load_state()["bridges_installed"]:
+                return {"installed": True, "changed": False, "next_step": "Choose the sites to connect."}
+            if not marker.is_file() or marker.read_text(encoding="utf-8") != owner:
+                raise RuntimeError("The bridge folder is already in use. Leave it intact and check its contents.")
+        else:
+            venv.mkdir(parents=True)
+            marker.write_text(owner, encoding="utf-8")
         cp_v = self._run(
             [self.cfg["bridges_python"], "-m", "venv", "--system-site-packages", str(venv)],
             timeout=120,
@@ -343,36 +379,39 @@ class OrganiserHub:
         )
         if cp_v.returncode != 0:
             self._audit("install_bridges", started, cmds, "error", cp_v.stderr)
-            raise RuntimeError("Could not create the isolated environment for the platform bridges.")
+            raise RuntimeError("Could not create the isolated environment for the agent bridges.")
         scripts = venv / ("Scripts" if os.name == "nt" else "bin")
         pip_exe = str(scripts / ("pip.exe" if os.name == "nt" else "pip"))
         sources = self.cfg["bridge_sources"]
         cp_pip = self._run(
-            [pip_exe, "install", "--no-deps", "--no-build-isolation", *sources],
+            [pip_exe, "install", "--no-index", "--disable-pip-version-check", "--no-deps", "--no-build-isolation", *sources],
             timeout=180,
             commands=cmds,
         )
         if cp_pip.returncode != 0:
             self._audit("install_bridges", started, cmds, "error", cp_pip.stderr)
-            raise RuntimeError("Bridge installation failed: " + cp_pip.stderr.strip()[:200])
+            if "invalid command 'bdist_wheel'" in cp_pip.stderr:
+                raise RuntimeError("One connector is missing its installable package. Supply a built wheel for offline installation.")
+            raise RuntimeError("Agent bridge installation failed. The existing site settings are unchanged. Check the local installation log.")
         verified: list[str] = []
         for exe_name in ("deliberaide-cli", "polis", "consul", "decidim"):
             exe = str(scripts / (f"{exe_name}.exe" if os.name == "nt" else exe_name))
             chk = self._run([exe, "--help"], timeout=30, commands=cmds)
             if chk.returncode != 0:
                 self._audit("install_bridges", started, cmds, "error", f"{exe_name} --help failed")
-                raise RuntimeError(f"Installed bridge {exe_name} did not respond.")
+                raise RuntimeError(f"Installed agent bridge {exe_name} did not respond.")
             verified.append(exe_name)
         state = self._load_state()
         state["bridges_installed"] = True
         self._save_state(state)
+        marker.unlink(missing_ok=True)
         out = {
             "installed": True,
-            "bridges_ready": verified,
+            "agent_bridges_ready": verified,
             "what_they_do": {
-                "deliberaide-cli": "reads group discussions, transcripts, and recommendation documents",
+                "deliberaide-cli": "reads group discussions, circle transcripts, and recommendation documents",
                 "polis": "opens public votes, adds statements, moderates them, and reads back results",
-                "consul": "publishes public proposals and reads back site status",
+                "consul": "publishes public proposals and checks site status",
                 "decidim": "ready when you want to connect a Decidim site",
             },
             "next_step": "Ask which platforms the organiser wants to connect.",
@@ -387,7 +426,7 @@ class OrganiserHub:
         key = platform_name.strip().lower()
         if any(tok in key for tok in ("consul", "pol.is", "polis", "voxit", "deliberaide")):
             norm = "consul" if "consul" in key else ("polis" if ("polis" in key or "pol.is" in key or "voxit" in key) else "deliberaide")
-            connected = norm in state["connected_platforms"]
+            connected = _connected(state, norm)
             res = {
                 "platform": self.cfg["platforms"][norm]["label"],
                 "local_test_instance_available": True,
@@ -402,10 +441,11 @@ class OrganiserHub:
                 "bridge_available": True,
                 "connected_now": False,
                 "honest_answer": (
-                    "The Decidim bridge is already installed, so you do not need to build a bridge from scratch. "
-                    "To connect a real Decidim site, you need the site address and an API user token from its administrator "
-                    "(and the optional admin module if you want the assistant to create new processes). "
-                    "To run Decidim's own AI features locally with Fireside, the site also needs an OpenAI- or Ollama-compatible setting."
+                    "Decidim is not installed on this computer yet, so it is not connected here. "
+                    "A bridge is available for it. "
+                    "To connect a Decidim site, you need the site address and a sign-in token from the person who runs it "
+                    "(plus the optional admin add-on if you want the assistant to create new processes). "
+                    "To run Decidim's own writing helpers through Fireside, the site also needs a setting that points to your own computer."
                 ),
             }
         else:
@@ -415,12 +455,10 @@ class OrganiserHub:
                 "bridge_available": False,
                 "connected_now": False,
                 "honest_answer": (
-                    f"There is no bridge installed for {platform_name.strip()} yet, and it is not connected here. "
-                    "What it takes depends on how the platform is built: "
-                    "(1) If it has an open API or you self-host it, a developer or coding assistant can build a small "
-                    "command-line bridge from its API documentation—usually in under an hour (for comparison, the Decidim bridge took 49 minutes). "
-                    "(2) To power its built-in AI locally with Fireside, the platform must let you point its AI settings to a local address on your own computer or server. "
-                    "(3) If the vendor locks AI inside their own cloud with no custom address option, Fireside cannot move that AI locally until the provider opens that setting."
+                    f"There is no agent bridge installed for {platform_name.strip()} yet, and it is not connected here. "
+                    "I can check whether the platform lets you choose where its AI runs. "
+                    "For a new bridge we need a way to read or update the site with your permission. "
+                    "If the vendor requires its own cloud for a feature, Fireside cannot run that feature locally."
                 ),
             }
         self._audit("check_platform_support", started, cmds, "ok", {"platform": platform_name})
@@ -431,9 +469,9 @@ class OrganiserHub:
         cmds: list[dict[str, Any]] = []
         state = self._load_state()
         if not state["fireside_installed"]:
-            raise RuntimeError("Install Fireside local AI first before connecting platforms.")
+            raise RuntimeError("Install Fireside first before connecting platforms.")
         if not state["bridges_installed"]:
-            raise RuntimeError("Install the platform bridges first before connecting platforms.")
+            raise RuntimeError("Install the agent bridges first before connecting platforms.")
 
         norm_list: list[str] = []
         for raw in platforms:
@@ -477,6 +515,15 @@ class OrganiserHub:
                     self._audit("connect_platforms", started, cmds, "error", f"{name} install failed")
                     raise RuntimeError(f"Could not connect Fireside to {pcfg['label']}: {cp_inst.stdout.strip()}")
 
+            elif name not in state["connected_platforms"]:
+                raise RuntimeError("An existing installation needs review before connecting this site.")
+            # Keep Undo available after a bridge or later platform fails.
+            state["connected_platforms"][name] = {
+                "label": pcfg["label"], "app_dir": str(app_dir), "settings_file": pcfg["settings_file"],
+                "before_sha256": before_sha, "after_sha256": _sha256_file(settings_path),
+                "connected_at": _now_iso(), "bridge_verified": False,
+            }
+            self._save_state(state)
             # 2. Configure & verify the real agent bridge for this local test instance
             bridge_check = ""
             if name == "consul":
@@ -552,17 +599,12 @@ class OrganiserHub:
                     raise RuntimeError(f"deliberAIde bridge check failed: {cp_d.stderr.strip()}")
                 bridge_check = "deliberAIde local discussion readable through bridge"
 
-            state["connected_platforms"][name] = {
-                "label": pcfg["label"],
-                "app_dir": str(app_dir),
-                "settings_file": pcfg["settings_file"],
-                "before_sha256": before_sha,
-                "after_sha256": _sha256_file(settings_path),
-                "connected_at": _now_iso(),
-            }
+            state["connected_platforms"][name]["bridge_verified"] = True
+            self._save_state(state)
             results[name] = {
                 "platform": pcfg["label"],
-                "local_ai_connected": True,
+                "local_settings_updated": True,
+                "native_site_ai_verified": False,
                 "original_settings_backed_up": True,
                 "bridge_verified": bridge_check,
                 "local_url": pcfg.get("public_url") or pcfg["base_url"],
@@ -571,22 +613,167 @@ class OrganiserHub:
         self._save_state(state)
         out = {
             "connected": results,
-            "where_words_stay": "All text and settings stay on this computer.",
+            "where_words_stay": PRIVACY_NOTE,
             "undo_available": "Every platform's original settings are backed up and can be restored with Undo.",
         }
         self._audit("connect_platforms", started, cmds, "ok", {"platforms": list(results)})
         return out
 
+    def _unwrap_da(self, raw_stdout: str) -> Any:
+        env = json.loads(raw_stdout)
+        if isinstance(env, dict):
+            if "response" in env and isinstance(env["response"], dict) and "body" in env["response"]:
+                return env["response"]["body"]
+            if "data" in env:
+                return env["data"]
+        return env
+
     def read_discussion(self) -> dict[str, Any]:
         started = time.monotonic()
         cmds: list[dict[str, Any]] = []
         state = self._load_state()
-        if "deliberaide" not in state["connected_platforms"]:
-            raise RuntimeError("Connect deliberAIde first before reading the discussion.")
+        if not _connected(state, "deliberaide"):
+            raise RuntimeError("Connect deliberAIde first before reading the circles.")
         pcfg = self.cfg["platforms"]["deliberaide"]
         cli_env = self._cli_env()
         da_exe = self._bridge_exe("deliberaide-cli")
+        web_base = pcfg["public_url"].rstrip("/")
 
+        session_id = pcfg.get("session_id")
+        if session_id:
+            cp_list = self._run(
+                [da_exe, "--profile", "local-demo", "--json", "discussions", "list-discussions",
+                 "--session-id", session_id],
+                env=cli_env, timeout=30, commands=cmds,
+            )
+            if cp_list.returncode != 0:
+                raise RuntimeError("Could not list circles from deliberAIde.")
+            list_raw = self._unwrap_da(cp_list.stdout)
+            disc_items = list_raw.get("items", list_raw) if isinstance(list_raw, dict) else list_raw
+            if not isinstance(disc_items, list) or not disc_items:
+                raise RuntimeError("No circles found in the local deliberAIde session.")
+
+            def _sort_key(d: dict[str, Any]) -> tuple[int, str]:
+                s = d.get("settings") or {}
+                return (int(s.get("circle_index", 999)), str(d.get("title") or ""))
+
+            disc_items = sorted(disc_items, key=_sort_key)
+
+            circles_out: list[dict[str, Any]] = []
+            all_languages: list[str] = []
+            question = ""
+            addressed_to = ""
+            short_topic = ""
+            is_technical_test = False
+            total_statements = 0
+
+            for c_idx, disc_stub in enumerate(disc_items, start=1):
+                did = str(disc_stub["id"])
+                settings_blob = disc_stub.get("settings")
+                disc = disc_stub
+                if not isinstance(settings_blob, dict) or "segments_meta" not in settings_blob:
+                    cp_d = self._run(
+                        [da_exe, "--profile", "local-demo", "--json", "discussions", "get-discussion",
+                         "--discussion-id", did],
+                        env=cli_env, timeout=30, commands=cmds,
+                    )
+                    if cp_d.returncode == 0:
+                        disc = self._unwrap_da(cp_d.stdout)
+                        settings_blob = disc.get("settings") or {}
+                    else:
+                        settings_blob = settings_blob or {}
+
+                question = question or str(settings_blob.get("question") or "")
+                addressed_to = addressed_to or str(settings_blob.get("addressed_to") or "")
+                short_topic = short_topic or str(settings_blob.get("short_topic") or "")
+                if settings_blob.get("is_technical_test"):
+                    is_technical_test = True
+
+                cp_segs = self._run(
+                    [da_exe, "--profile", "local-demo", "--json", "segments", "list-segments",
+                     "--discussion-id", did, "--final-only", "true", "--limit", "100"],
+                    env=cli_env, timeout=30, commands=cmds,
+                )
+                if cp_segs.returncode != 0:
+                    raise RuntimeError(f"Could not read statements for circle '{disc.get('title', did)}'.")
+                segs_raw = self._unwrap_da(cp_segs.stdout)
+                seg_items = segs_raw.get("items", segs_raw) if isinstance(segs_raw, dict) else segs_raw
+                seg_meta_map = settings_blob.get("segments_meta") or {}
+
+                disc_url = f"{web_base}/studio/discuss/{did}"
+                circle_langs: list[str] = []
+                stmts_out: list[dict[str, Any]] = []
+                for item in seg_items:
+                    idx = int(item.get("citation_index") or item.get("segment_index") or 1)
+                    meta = seg_meta_map.get(str(idx)) or {}
+                    lang = str(meta.get("language") or item.get("detected_language") or "en")
+                    if lang not in circle_langs:
+                        circle_langs.append(lang)
+                    if lang not in all_languages:
+                        all_languages.append(lang)
+                    row: dict[str, Any] = {
+                        "citation": meta.get("citation") or item.get("speaker_id") or f"C{c_idx}-S{idx}",
+                        "language": lang,
+                        "original_text": item.get("text_anonymized") or item.get("text") or "",
+                        "support_or_dissent": meta.get("support_or_dissent") or "",
+                        "page_reference": meta.get("page_reference") or "",
+                        "source_url": meta.get("source_url") or settings_blob.get("source_url") or "",
+                        "local_segment_url": f"{disc_url}#segment-{item['id']}" if item.get("id") else disc_url,
+                    }
+                    en_trans = (item.get("text_anonymized_translated") or "").strip()
+                    if en_trans and en_trans != row["original_text"]:
+                        row["english_working_translation"] = en_trans
+                    stmts_out.append(row)
+                    total_statements += 1
+
+                circles_out.append(
+                    {
+                        "circle_index": c_idx,
+                        "process": settings_blob.get("process") or disc.get("title") or f"Circle {c_idx}",
+                        "languages": circle_langs,
+                        "discussion_url": disc_url,
+                        "source_url": settings_blob.get("source_url") or "",
+                        "statements": stmts_out,
+                    }
+                )
+
+            state["active_material"] = {
+                "question": question,
+                "short_topic": short_topic,
+                "addressed_to": addressed_to,
+                "is_technical_test": is_technical_test,
+                "circles_count": len(circles_out),
+                "total_statements": total_statements,
+                "languages": all_languages,
+                "sources": [
+                    {key: st.get(key, "") for key in ("citation", "source_url", "local_segment_url", "language", "support_or_dissent")}
+                    for circle in circles_out for st in circle["statements"]
+                ],
+            }
+            self._save_state(state)
+
+            out = {
+                "platform": "deliberAIde (local test instance)",
+                "question": question,
+                "addressed_to": addressed_to,
+                "is_technical_test": is_technical_test,
+                "circles_count": len(circles_out),
+                "total_statements": total_statements,
+                "languages": all_languages,
+                "circles": circles_out,
+                "instruction": (
+                    "Read all circles' statements in their original languages. Bring together agreements, "
+                    "differences, conditions, and minority views across all circles, keeping every statement "
+                    "linked to its source URL, local deliberAIde link, and original language. Never invent "
+                    "statements, alter their meaning, or lose a minority view. Draft 5 to 6 clear, neutral "
+                    "Pol.is voting statements covering both shared red lines/agreements and minority views, "
+                    "and ask the organiser for permission before opening the vote."
+                ),
+            }
+            self._audit("read_discussion", started, cmds, "ok", {"circles": len(circles_out), "segments": total_statements})
+            return out
+
+        # Single-discussion fallback path
         cp_disc = self._run(
             [da_exe, "--profile", "local-demo", "--json", "discussions", "get-discussion",
              "--discussion-id", pcfg["discussion_id"]],
@@ -594,8 +781,7 @@ class OrganiserHub:
         )
         if cp_disc.returncode != 0:
             raise RuntimeError("Could not read discussion from deliberAIde.")
-        disc_env = json.loads(cp_disc.stdout)
-        disc = disc_env.get("response", {}).get("body", disc_env.get("data", disc_env))
+        disc = self._unwrap_da(cp_disc.stdout)
 
         cp_art = self._run(
             [da_exe, "--profile", "local-demo", "--json", "artifacts", "get-artifact",
@@ -604,8 +790,7 @@ class OrganiserHub:
         )
         if cp_art.returncode != 0:
             raise RuntimeError("Could not read recommendation document from deliberAIde.")
-        art_env = json.loads(cp_art.stdout)
-        art = art_env.get("response", {}).get("body", art_env.get("data", art_env))
+        art = self._unwrap_da(cp_art.stdout)
 
         cp_segs = self._run(
             [da_exe, "--profile", "local-demo", "--json", "artifacts", "list-artifact-discussion-segments",
@@ -614,11 +799,9 @@ class OrganiserHub:
         )
         if cp_segs.returncode != 0:
             raise RuntimeError("Could not read transcript segments from deliberAIde.")
-        segs_env = json.loads(cp_segs.stdout)
-        segs_raw = segs_env.get("response", {}).get("body", segs_env.get("data", segs_env))
+        segs_raw = self._unwrap_da(cp_segs.stdout)
         items = segs_raw.get("items", segs_raw) if isinstance(segs_raw, dict) else segs_raw
 
-        web_base = pcfg["public_url"].rstrip("/")
         disc_url = f"{web_base}/studio/discuss/{pcfg['discussion_id']}"
         segments = []
         for item in items:
@@ -627,8 +810,9 @@ class OrganiserHub:
                 {
                     "citation": f"S{idx}",
                     "speaker": item.get("speaker_id") or "Participant",
+                    "language": item.get("detected_language") or "en",
                     "text": item.get("text_anonymized") or item.get("text") or "",
-                    "source_url": f"{disc_url}#segment-{idx}",
+                    "source_url": f"{disc_url}#segment-{item['id']}" if item.get("id") else disc_url,
                 }
             )
 
@@ -659,7 +843,7 @@ class OrganiserHub:
         started = time.monotonic()
         cmds: list[dict[str, Any]] = []
         state = self._load_state()
-        if "polis" not in state["connected_platforms"]:
+        if not _connected(state, "polis"):
             raise RuntimeError("Connect Pol.is first before opening a public vote.")
         clean_stmts = [str(s).strip() for s in statements if str(s).strip()]
         if len(clean_stmts) < 2:
@@ -698,6 +882,7 @@ class OrganiserHub:
 
         pcfg = self.cfg["platforms"]["polis"]
         vote_url = f"{pcfg['public_url'].rstrip('/')}/vote/{cid}"
+        participant_url = (pcfg.get("participation_url") or "").rstrip("/")
         state["vote"] = {
             "conversation_id": cid,
             "topic": topic.strip(),
@@ -713,8 +898,8 @@ class OrganiserHub:
             "statements_added": len(clean_stmts),
             "statements": clean_stmts,
             "vote_url": vote_url,
-            "starting_votes": 0,
-            "next_step": "Share the voting link so people can vote, then ask to read the results.",
+            "participant_url": f"{participant_url}/{cid}" if participant_url else None,
+            "next_step": "Open the participant page on this laptop. The separate results page only shows counts.",
         }
         self._audit("open_vote", started, cmds, "ok", {"conversation_id": cid, "statements": len(clean_stmts)})
         return out
@@ -727,6 +912,10 @@ class OrganiserHub:
         cid = (conversation_id or vote_meta.get("conversation_id") or "").strip()
         if not cid:
             raise RuntimeError("No public vote has been opened yet.")
+        if not re.fullmatch(r"[a-zA-Z0-9]{1,32}", cid) or cid != vote_meta.get("conversation_id"):
+            raise RuntimeError("Choose the local conversation opened for this discussion.")
+        if not _connected(state, "polis"):
+            raise RuntimeError("Connect Pol.is first.")
         cli_env = self._cli_env()
         polis_exe = self._bridge_exe("polis")
 
@@ -744,6 +933,8 @@ class OrganiserHub:
 
         comments_csv = export_dir / f"{cid}-comments.csv"
         votes_csv = export_dir / f"{cid}-votes.csv"
+        if not votes_csv.is_file() or not comments_csv.is_file():
+            raise RuntimeError("The export is incomplete. Check the vote again before drawing conclusions.")
         voters: set[str] = set()
         passes_by_tid: dict[int, int] = {}
         if votes_csv.is_file():
@@ -777,15 +968,27 @@ class OrganiserHub:
 
         pcfg = self.cfg["platforms"]["polis"]
         vote_url = vote_meta.get("vote_url") or f"{pcfg['public_url'].rstrip('/')}/vote/{cid}"
+        mat = state.get("active_material") or {}
+        addressed = mat.get("addressed_to") or ""
+        if not results or {r["statement"] for r in results} != set(vote_meta["statements"]):
+            raise RuntimeError("The statements changed. Review them before preparing a proposal.")
+        simulated = bool(self.cfg.get("simulated_responses"))
         out = {
             "conversation_id": cid,
             "vote_url": vote_url,
             "total_voters": len(voters),
             "statement_results": results,
+            "responses_are_simulated": simulated,
+            "published_sources": mat.get("sources", []),
+            "addressed_to": addressed,
+            "question": mat.get("question") or "",
             "instruction": (
-                "Report the vote tallies clearly, draft the public CONSUL proposal including reasons, "
-                "conditions, the minority view, and clickable links back to each deliberAIde source segment "
-                "and to the Pol.is vote URL. Ask the organiser for permission before publishing."
+                ("All local responses are simulated. Label them as a test and keep them separate from the published findings. "
+                 if simulated else "") +
+                "Report the exact vote tallies without changing any number. Draft the public CONSUL Democracy "
+                "proposal addressed to the named institution, including reasons, conditions, minority views, "
+                "vote numbers, original languages and published sources, plus clickable links back to each "
+                "deliberAIde segment and to the Pol.is vote URL. Ask the organiser for permission before publishing."
             ),
         }
         self._audit("read_vote_results", started, cmds, "ok", {"cid": cid, "voters": len(voters), "rows": len(results)})
@@ -795,15 +998,25 @@ class OrganiserHub:
         started = time.monotonic()
         cmds: list[dict[str, Any]] = []
         state = self._load_state()
-        if "consul" not in state["connected_platforms"]:
-            raise RuntimeError("Connect CONSUL first before publishing a proposal.")
+        if not _connected(state, "consul"):
+            raise RuntimeError("Connect CONSUL Democracy first before publishing a proposal.")
         clean_title = title.strip()[:80]
         clean_summary = summary.strip()[:200]
         clean_body = body.strip()
-        if "http://127.0.0.1:" not in clean_body:
+        vote_url = (state.get("vote") or {}).get("vote_url")
+        material = state.get("active_material") or {}
+        sources = material.get("sources", [])
+        hrefs = {html.unescape(url) for url in re.findall(r'<a href="([^"]+)">', _markdown_to_html(clean_body))}
+        required = {vote_url}
+        for source in sources:
+            required.update((source["source_url"], source["local_segment_url"].split("#")[0]))
+        linked = hrefs | {url.split("#segment-")[0] for url in hrefs}
+        if not vote_url or not required.issubset(linked) or (material.get("circles_count") and not sources):
             raise RuntimeError(
-                "Every published claim must link back to where it was said (include the local deliberAIde and Pol.is links)."
+                "Please link back to this Pol.is vote, each discussion and each original report before publishing."
             )
+        if self.cfg.get("simulated_responses") and not re.search(r"\bsimulated\b", clean_body, re.I):
+            raise RuntimeError("The proposal must identify these responses as simulated.")
 
         pcfg = self.cfg["platforms"]["consul"]
         cli_env = self._cli_env()
@@ -832,7 +1045,7 @@ class OrganiserHub:
             attrs_file.unlink(missing_ok=True)
         if cp.returncode != 0:
             self._audit("publish_proposal", started, cmds, "error", cp.stderr or cp.stdout)
-            raise RuntimeError("Could not publish proposal to CONSUL: " + (cp.stderr.strip() or cp.stdout.strip())[:250])
+            raise RuntimeError("Could not publish proposal to CONSUL Democracy: " + (cp.stderr.strip() or cp.stdout.strip())[:250])
 
         created = json.loads(cp.stdout)
         rec = created.get("data", created)
@@ -843,6 +1056,8 @@ class OrganiserHub:
         state["published_proposal"] = {
             "id": pid,
             "title": clean_title,
+            "summary": clean_summary,
+            "body": clean_body,
             "url": prop_url,
             "published_at": _now_iso(),
         }
@@ -852,8 +1067,8 @@ class OrganiserHub:
             "proposal_id": pid,
             "title": clean_title,
             "proposal_url": prop_url,
-            "links_verified": True,
-            "next_step": "Open the CONSUL proposal link to review it, or ask to undo the setup when finished.",
+            "links_verified": False,
+            "next_step": "Open the CONSUL Democracy proposal link to review it, or ask to undo the setup when finished.",
         }
         self._audit("publish_proposal", started, cmds, "ok", {"id": pid, "url": prop_url})
         return out
@@ -883,6 +1098,8 @@ class OrganiserHub:
             }
             if not matched:
                 raise RuntimeError(f"{meta['label']} settings checksum did not match the original backup.")
+            del state["connected_platforms"][name]
+            self._save_state(state)
 
         cp_stop = self._run(self._fireside_cmd("runtime-stop"), env=fs_env, timeout=60, commands=cmds)
         cp_stat = self._run(self._fireside_cmd("runtime-status"), env=fs_env, timeout=30, commands=cmds)
@@ -890,21 +1107,30 @@ class OrganiserHub:
         if cp_stat.returncode == 0:
             rt_running = bool(json.loads(cp_stat.stdout).get("running", False))
 
-        # Clean up temporary local CLI profile directories
+        if cp_stop.returncode or rt_running:
+            raise RuntimeError("The site settings have been restored. I could not verify that Fireside stopped.")
+
+        # Only remove the known disposable homes in this rehearsal folder.
+        profiles_removed = True
         for key, home_dir in self.cfg["cli_homes"].items():
             p = Path(home_dir)
             if p.exists():
-                shutil.rmtree(p, ignore_errors=True)
+                site = key.removesuffix("_CLI_HOME").lower()
+                expected = self.manifest_path.parent / "cli-homes" / site
+                if site not in {"deliberaide", "polis", "consul", "decidim"} or p.resolve() != expected or p != expected:
+                    profiles_removed = False
+                    continue
+                shutil.rmtree(p)
 
         state["connected_platforms"] = {}
         state["fireside_installed"] = False
         self._save_state(state)
         out = {
             "undone": True,
-            "local_ai_stopped": (cp_stop.returncode == 0 and not rt_running),
+            "fireside_stopped": (cp_stop.returncode == 0 and not rt_running),
             "platforms_restored": restored,
-            "all_settings_match_original": all(v["restored_byte_for_byte"] for v in restored.values()),
-            "temporary_bridge_profiles_removed": True,
+            "all_settings_match_original": bool(restored) and all(v["restored_byte_for_byte"] for v in restored.values()),
+            "temporary_bridge_profiles_removed": profiles_removed,
         }
         self._audit("undo_setup", started, cmds, "ok", out)
         return out
@@ -938,15 +1164,15 @@ class OrganiserHub:
                     },
                     {
                         "name": "install_fireside",
-                        "description": "Install and start Fireside local AI on this computer. Ask the organiser for permission before calling.",
+                        "description": "Install and start Fireside on this computer so the group runs it itself. Ask the organiser for permission before calling.",
                         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-                        "annotations": {"title": "Install Fireside local AI", "readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+                        "annotations": {"title": "Install Fireside", "readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
                     },
                     {
                         "name": "install_bridges",
-                        "description": "Install the open-source civic-tech platform bridges (deliberAIde, Pol.is, CONSUL, Decidim) on this computer. Ask for permission first.",
+                        "description": "Install the prepared agent bridges on this computer when requested. The assistant shows a confirmation before running.",
                         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-                        "annotations": {"title": "Install platform bridges", "readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+                        "annotations": {"title": "Install agent bridges", "readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
                     },
                     {
                         "name": "check_platform_support",
@@ -961,7 +1187,7 @@ class OrganiserHub:
                     },
                     {
                         "name": "connect_platforms",
-                        "description": "Back up original settings and connect named local platforms (consul, polis, deliberaide) to Fireside local AI and their bridges. Ask for permission first.",
+                        "description": "Back up original settings and connect named local platforms (consul, polis, deliberaide) to Fireside and their agent bridges. Ask for permission first.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -978,22 +1204,22 @@ class OrganiserHub:
                     },
                     {
                         "name": "read_discussion",
-                        "description": "Read the group discussion and source citations from the local deliberAIde test instance. Read-only.",
+                        "description": "Read all circles' statements in their original languages and source links from the local deliberAIde test instance. Read-only.",
                         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-                        "annotations": {"title": "Read discussion from deliberAIde", "readOnlyHint": True, "openWorldHint": False},
+                        "annotations": {"title": "Read circles from deliberAIde", "readOnlyHint": True, "openWorldHint": False},
                     },
                     {
                         "name": "open_vote",
-                        "description": "Open a new public vote on the local Pol.is test instance with statements from the discussion. Ask the organiser for permission before calling.",
+                        "description": "Open a new public vote on the local Pol.is test instance with statements from the circles. Ask the organiser for permission before calling.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "topic": {"type": "string", "description": "Short title for the vote."},
-                                "description": {"type": "string", "description": "Short plain explanation of the vote with a link to the source discussion."},
+                                "description": {"type": "string", "description": "Short plain explanation of the vote with a link to the source circles."},
                                 "statements": {
                                     "type": "array",
                                     "items": {"type": "string"},
-                                    "description": "Clear voting statements (each under 140 characters if possible, neutral and grounded in the discussion).",
+                                    "description": "Clear voting statements (each under 140 characters if possible, neutral and grounded in what participants actually said).",
                                 },
                             },
                             "required": ["topic", "description", "statements"],
@@ -1015,22 +1241,22 @@ class OrganiserHub:
                     },
                     {
                         "name": "publish_proposal",
-                        "description": "Publish the recommendation, reasons, conditions, minority view, vote outcome, and source links to the local CONSUL test site. Ask the organiser for permission before calling.",
+                        "description": "Publish the shared result addressed to a named institution—with reasons, conditions, minority views, exact vote tallies, and source links—to the local CONSUL Democracy test site. Ask the organiser for permission before calling.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "title": {"type": "string", "description": "Proposal title (under 80 characters)."},
                                 "summary": {"type": "string", "description": "One-sentence summary (under 200 characters)."},
-                                "body": {"type": "string", "description": "Full text with reasons, conditions, minority view, vote tallies, and clickable links back to the deliberAIde segments and Pol.is vote."},
+                                "body": {"type": "string", "description": "Full text addressed to the named institution, with reasons, conditions, minority views, exact vote tallies, original languages, and clickable links back to the deliberAIde segments, published sources, and Pol.is vote."},
                             },
                             "required": ["title", "summary", "body"],
                             "additionalProperties": False,
                         },
-                        "annotations": {"title": "Publish proposal to CONSUL", "readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+                        "annotations": {"title": "Publish proposal to CONSUL Democracy", "readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
                     },
                     {
                         "name": "undo_setup",
-                        "description": "Restore every connected platform's original settings byte-for-byte, stop Fireside local AI, and verify the original files are back. Ask for permission first.",
+                        "description": "Restore every connected platform's original settings byte-for-byte, stop Fireside, and verify the original files are back. Ask for permission first.",
                         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
                         "annotations": {"title": "Undo setup and restore settings", "readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
                     },
@@ -1085,7 +1311,7 @@ def serve(hub: OrganiserHub, reader, writer) -> None:
             if type(request_id) not in (str, int) or not isinstance(req.get("params", {}), dict):
                 raise TypeError
             response = {"result": hub.dispatch(req["method"], req.get("params", {}))}
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             response = {"error": {"code": -32700, "message": "Parse error"}}
         except TypeError:
             response = {"error": {"code": -32600, "message": "Invalid request"}}
@@ -1101,4 +1327,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
     args = parser.parse_args()
-    serve(OrganiserHub(args.manifest), sys.stdin, sys.stdout)
+    # Read JSON as UTF-8 bytes even when Windows pipes default to the system code page.
+    serve(OrganiserHub(args.manifest), sys.stdin.buffer, sys.stdout)
