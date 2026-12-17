@@ -20,8 +20,13 @@
 
 ## Demo
 
-<!-- DEMO_VIDEO_PLACEHOLDER: Replace this block with the GitHub-hosted final demo video URL once camera takes are spliced -->
-> **4-minute prototype walkthrough (final cut uploading shortly):** introduces the problem and two conditions for sovereign civic AI, shows assistant-led setup on a 32 GB laptop, locally powers **deliberAIde**, **Pol.is**, and **CONSUL Democracy**, and connects them end-to-end through permission-gated [civic tech agent bridges](https://github.com/deliberAIde/civic-tech-agent-bridges).
+<p align="center">
+  <a href="https://github.com/saaltrecker/fireside-stack/releases/download/v0.1-prototype/Fireside-Demo-Web.mp4">
+    <img src="docs/assets/demo-cover.png" alt="Watch the 6-minute Fireside AI Stack working prototype demo: Local AI for Democracy" width="100%" />
+  </a>
+</p>
+
+> **6-minute working prototype walkthrough** ([watch / download MP4](https://github.com/saaltrecker/fireside-stack/releases/download/v0.1-prototype/Fireside-Demo-Web.mp4) · [English captions (.srt)](https://github.com/saaltrecker/fireside-stack/releases/download/v0.1-prototype/Fireside-v4.en.srt)): introduces the problem and two conditions for sovereign civic AI, shows assistant-led setup on a 32 GB laptop, locally powers **deliberAIde**, **Pol.is**, and **CONSUL Democracy**, and connects them end-to-end through permission-gated [civic tech agent bridges](https://github.com/deliberAIde/civic-tech-agent-bridges).
 
 ---
 
